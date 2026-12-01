@@ -1,5 +1,5 @@
 # Copyright (c) 2026 liblaf
-"""Non-invasive HEAD + diff.patch capture, dirty LFS rejection, and submodule checks."""
+"""Non-invasive base-commit, head-commit, and diff.patch capture with LFS/submodule checks."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def test_capture_preserves_index_and_produces_applicable_diff_patch(
     (repo / "source.py").write_text("original\n")
     (repo / "removed.py").write_text("remove me\n")
     (repo / ".gitignore").write_text(
-        "ignored.py\ncherries/\nexp/**/data/\nexp/**/figs/\nexp/**/tmp/\n"
+        "ignored.py\ncherries/\nexp/**/assets/\nexp/**/data/\nexp/**/tmp/\n"
     )
     study = repo / "exp/2026/11/15/test"
     (study / "data").mkdir(parents=True)
@@ -79,28 +79,29 @@ def test_capture_preserves_index_and_produces_applicable_diff_patch(
     (repo / "cherries/record").write_text("excluded\n")
     (study / "data/tracked.dat").write_text("mutated tracked data\n")
     (study / "tmp/debug.bin").write_bytes(b"mutated tracked debug")
-    (study / "figs").mkdir()
-    (study / "figs/plot.png").write_bytes(b"excluded")
+    (study / "assets").mkdir()
+    (study / "assets/plot.png").write_bytes(b"excluded")
 
     index = (repo / ".git/index").read_bytes()
-    recorded_head, patch = _git.capture(repo)
+    captured = _git.capture(repo)
 
-    assert recorded_head == head
+    assert captured.base_commit == head
+    assert captured.head_commit == head
     assert (repo / ".git/index").read_bytes() == index
     assert git(repo, "rev-parse", "HEAD").decode().strip() == head
     assert not git(repo, "for-each-ref", "refs/cherries/").strip()
-    assert patch
-    patch_text = patch.decode("utf-8", errors="replace")
+    assert captured.patch
+    patch_text = captured.patch.decode("utf-8", errors="replace")
     assert "cherries/" not in patch_text
     assert "data/tracked.dat" not in patch_text
     assert "tmp/debug.bin" not in patch_text
-    assert "figs/plot.png" not in patch_text
+    assert "assets/plot.png" not in patch_text
 
-    # Reproducing on a clean clone of HEAD with git apply restores exact ending source.
+    # Reproducing on a clean clone of base-commit with git apply restores exact ending source.
     clone = tmp_path / "clone"
     git(tmp_path, "clone", str(repo), str(clone))
-    git(clone, "checkout", recorded_head)
-    git(clone, "apply", "--index", data=patch)
+    git(clone, "checkout", captured.base_commit)
+    git(clone, "apply", "--index", data=captured.patch)
     assert (clone / "source.py").read_text() == "ending\n"
     assert not (clone / "removed.py").exists()
     assert (clone / "ignored.py").read_text() == "staged ignored\n"
@@ -116,9 +117,8 @@ def test_clean_repo_produces_empty_patch(tmp_path: Path) -> None:
     repo = init(tmp_path / "repo")
     (repo / "main.py").write_text("pass\n")
     head = commit(repo)
-    recorded_head, patch = _git.capture(repo)
-    assert recorded_head == head
-    assert patch == b""
+    captured = _git.capture(repo)
+    assert captured == _git.SourceCapture(base_commit=head, head_commit=head, patch=b"")
 
 
 def test_unborn_head_is_rejected(tmp_path: Path) -> None:
@@ -148,17 +148,18 @@ def test_clean_lfs_is_allowed_and_dirty_lfs_is_rejected(
 
     # Clean committed LFS with a dirty ordinary Python file succeeds.
     (repo / "main.py").write_text("v2\n")
-    recorded_head, patch = _git.capture(repo)
-    assert recorded_head == head
-    assert b"main.py" in patch
-    assert b"weights.bin" not in patch
+    captured = _git.capture(repo)
+    assert captured.base_commit == head
+    assert captured.head_commit == head
+    assert b"main.py" in captured.patch
+    assert b"weights.bin" not in captured.patch
 
     # Excluded study data matching *.bin is not treated as dirty LFS.
     data_file = repo / "exp/2026/11/15/study/data/mesh.bin"
     data_file.parent.mkdir(parents=True)
     data_file.write_bytes(b"study data")
-    recorded_head, _ = _git.capture(repo)
-    assert recorded_head == head
+    captured = _git.capture(repo)
+    assert captured.head_commit == head
 
     # Untracked LFS file outside excluded roots fails fast.
     (repo / "untracked.bin").write_bytes(b"new lfs")
@@ -186,17 +187,17 @@ def test_clean_submodule_is_allowed_and_dirty_submodule_is_rejected(
     head = commit(repo)
 
     # Clean submodule succeeds with empty patch.
-    recorded_head, patch = _git.capture(repo)
-    assert recorded_head == head
-    assert patch == b""
+    captured = _git.capture(repo)
+    assert captured == _git.SourceCapture(base_commit=head, head_commit=head, patch=b"")
 
     # Cleanly moving the submodule to a new commit records the gitlink bump.
     working_child = repo / "deps/child"
     (working_child / "lib.py").write_text("v2\n")
     new_child_head = commit(working_child, "v2")
-    recorded_head, patch = _git.capture(repo)
-    assert recorded_head == head
-    assert new_child_head.encode() in patch
+    captured = _git.capture(repo)
+    assert captured.head_commit == head
+    assert captured.base_commit == head
+    assert new_child_head.encode() in captured.patch
 
     # Any dirty modification or untracked file inside the submodule fails fast.
     (working_child / "lib.py").write_text("dirty\n")
@@ -219,13 +220,14 @@ def test_replacing_tracked_file_with_directory_produces_valid_patch(
     (repo / "module").mkdir()
     (repo / "module/new.py").write_text("new package\n")
 
-    recorded_head, patch = _git.capture(repo)
-    assert recorded_head == head
+    captured = _git.capture(repo)
+    assert captured.head_commit == head
+    assert captured.base_commit == head
 
     clone = tmp_path / "clone"
     git(tmp_path, "clone", str(repo), str(clone))
-    git(clone, "checkout", recorded_head)
-    git(clone, "apply", "--index", data=patch)
+    git(clone, "checkout", captured.base_commit)
+    git(clone, "apply", "--index", data=captured.patch)
     assert (clone / "module/new.py").read_text() == "new package\n"
 
 
@@ -244,13 +246,239 @@ def test_symlink_to_git_repo_and_custom_diff_config_produce_standard_patch(
     (repo / "main.py").write_text("v2\n")
     (repo / "link_to_other").symlink_to(other)
 
-    recorded_head, patch = _git.capture(repo)
-    assert recorded_head == head
-    assert b"diff --git a/main.py b/main.py" in patch
+    captured = _git.capture(repo)
+    assert captured.head_commit == head
+    assert captured.base_commit == head
+    assert b"diff --git a/main.py b/main.py" in captured.patch
 
     clone = tmp_path / "clone"
     git(tmp_path, "clone", str(repo), str(clone))
-    git(clone, "checkout", recorded_head)
-    git(clone, "apply", "--index", data=patch)
+    git(clone, "checkout", captured.base_commit)
+    git(clone, "apply", "--index", data=captured.patch)
     assert (clone / "main.py").read_text() == "v2\n"
     assert (clone / "link_to_other").is_symlink()
+
+
+def test_branch_capture_survives_squash_merge_and_branch_deletion(
+    tmp_path: Path,
+) -> None:
+    remote = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "--initial-branch=main", str(remote))
+
+    work = tmp_path / "work"
+    git(tmp_path, "clone", str(remote), str(work))
+    git(work, "config", "user.name", "Test")
+    git(work, "config", "user.email", "test@example.com")
+    (work / "model.py").write_text("v1\n")
+    (work / "obsolete.py").write_text("remove me\n")
+    base = commit(work, "initial main")
+    git(work, "push", "-u", "origin", "main")
+    git(work, "remote", "set-head", "origin", "main")
+
+    # Advance branch with commits, then test both clean branch and dirty worktree captures.
+    git(work, "checkout", "-b", "study/ablation")
+    (work / "model.py").write_text("v2\n")
+    (work / "obsolete.py").unlink()
+    (work / "helper.py").write_text("helper = 1\n")
+    commit(work, "branch commit 1")
+    (work / "model.py").write_text("v3\n")
+    branch_head = commit(work, "branch commit 2")
+
+    # Clean branch ahead of origin/main still emits a patch against base-commit.
+    clean_capture = _git.capture(work)
+    assert clean_capture.base_commit == base
+    assert clean_capture.head_commit == branch_head
+    assert clean_capture.patch
+
+    # Dirty edits on top of the branch are folded into the same base-commit patch.
+    (work / "model.py").write_text("v3-dirty\n")
+    (work / "untracked.py").write_text("extra = True\n")
+    dirty_capture = _git.capture(work)
+    assert dirty_capture.base_commit == base
+    assert dirty_capture.head_commit == branch_head
+    assert dirty_capture.patch
+
+    # Squash-merge the branch into main, push main, and delete the branch.
+    git(work, "checkout", "--", "model.py")
+    (work / "untracked.py").unlink()
+    git(work, "checkout", "main")
+    git(work, "merge", "--squash", "study/ablation")
+    commit(work, "feat: squash study/ablation")
+    git(work, "push", "origin", "main")
+    git(work, "branch", "-D", "study/ablation")
+
+    # In a fresh clone, the original branch HEAD no longer exists, yet both runs reproduce.
+    fresh = tmp_path / "fresh"
+    git(tmp_path, "clone", str(remote), str(fresh))
+    assert (
+        subprocess.run(
+            ["git", "-C", str(fresh), "cat-file", "-e", f"{branch_head}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+
+    git(fresh, "checkout", clean_capture.base_commit)
+    git(fresh, "apply", "--index", data=clean_capture.patch)
+    assert (fresh / "model.py").read_text() == "v3\n"
+    assert not (fresh / "obsolete.py").exists()
+    assert (fresh / "helper.py").read_text() == "helper = 1\n"
+
+    git(fresh, "reset", "--hard", dirty_capture.base_commit)
+    git(fresh, "apply", "--index", data=dirty_capture.patch)
+    assert (fresh / "model.py").read_text() == "v3-dirty\n"
+    assert not (fresh / "obsolete.py").exists()
+    assert (fresh / "helper.py").read_text() == "helper = 1\n"
+    assert (fresh / "untracked.py").read_text() == "extra = True\n"
+
+
+def test_base_commit_resolution_order_and_detached_worktree(tmp_path: Path) -> None:
+    remote = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "--initial-branch=trunk", str(remote))
+
+    work = tmp_path / "work"
+    git(tmp_path, "clone", str(remote), str(work))
+    git(work, "config", "user.name", "Test")
+    git(work, "config", "user.email", "test@example.com")
+    (work / "app.py").write_text("root\n")
+    root = commit(work, "root")
+    git(work, "push", "-u", "origin", "trunk")
+    git(work, "remote", "set-head", "origin", "trunk")
+
+    # Create origin/main and local main ahead of trunk to prove origin/HEAD wins first.
+    git(work, "checkout", "-b", "main")
+    (work / "app.py").write_text("origin-main\n")
+    origin_main = commit(work, "origin main")
+    git(work, "push", "-u", "origin", "main")
+
+    (work / "app.py").write_text("local-main\n")
+    local_main = commit(work, "local main")
+
+    git(work, "checkout", "-b", "feat")
+    (work / "app.py").write_text("feat\n")
+    feat = commit(work, "feat")
+
+    # 1. origin/HEAD (origin/trunk) wins even when origin/main and local main exist.
+    assert _git.capture(work).base_commit == root
+
+    # Works identically in a detached worktree.
+    worktree = tmp_path / "wt"
+    git(work, "worktree", "add", "--detach", str(worktree), feat)
+    wt_capture = _git.capture(worktree)
+    assert wt_capture.base_commit == root
+    assert wt_capture.head_commit == feat
+    git(work, "worktree", "remove", str(worktree))
+
+    # 2. Without origin/HEAD, origin/main wins over local main.
+    git(work, "remote", "set-head", "origin", "--delete")
+    assert _git.capture(work).base_commit == origin_main
+
+    # 3. Without origin/main, local main wins over HEAD.
+    git(work, "update-ref", "-d", "refs/remotes/origin/main")
+    assert _git.capture(work).base_commit == local_main
+
+    # 4. Without main (or on an orphan branch), falls back to HEAD.
+    git(work, "branch", "-D", "main")
+    assert _git.capture(work) == _git.SourceCapture(
+        base_commit=feat, head_commit=feat, patch=b""
+    )
+
+    # Orphan branch with unrelated history falls back to HEAD even when main exists.
+    git(work, "branch", "main", local_main)
+    git(work, "checkout", "--orphan", "orphan")
+    (work / "orphan.py").write_text("standalone\n")
+    orphan = commit(work, "orphan")
+    assert _git.capture(work) == _git.SourceCapture(
+        base_commit=orphan, head_commit=orphan, patch=b""
+    )
+
+
+def test_branch_diff_disables_textconv_for_committed_files(tmp_path: Path) -> None:
+    repo = init(tmp_path / "repo")
+    git(repo, "checkout", "-B", "main")
+    (repo / ".gitattributes").write_text("*.dat diff=custom\n")
+    (repo / "model.py").write_text("v1\n")
+    base = commit(repo, "base")
+
+    git(repo, "config", "diff.custom.textconv", "echo CONVERTED_TEXTCONV")
+    git(repo, "checkout", "-b", "feat")
+    (repo / "pointer.dat").write_text("raw-pointer-body\n")
+    head = commit(repo, "add pointer")
+
+    captured = _git.capture(repo)
+    assert captured.base_commit == base
+    assert captured.head_commit == head
+    assert b"CONVERTED_TEXTCONV" not in captured.patch
+    assert b"raw-pointer-body" in captured.patch
+
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", str(repo), str(clone))
+    git(clone, "checkout", captured.base_commit)
+    git(clone, "apply", "--index", data=captured.patch)
+    assert (clone / "pointer.dat").read_text() == "raw-pointer-body\n"
+
+
+def test_hostile_diff_config_still_produces_applicable_submodule_patch(
+    tmp_path: Path,
+) -> None:
+    child = init(tmp_path / "child")
+    (child / "lib.py").write_text("v1\n")
+    commit(child, "v1")
+
+    repo = init(tmp_path / "repo")
+    (repo / "main.py").write_text("v1\n")
+    commit(repo, "init")
+    git(repo, "submodule", "add", str(child), "deps/child")
+    head = commit(repo, "add submodule")
+
+    git(repo, "config", "color.ui", "always")
+    git(repo, "config", "color.diff", "always")
+    git(repo, "config", "diff.submodule", "log")
+    git(repo, "config", "diff.ignoreSubmodules", "all")
+
+    (repo / "main.py").write_text("v2\n")
+    working_child = repo / "deps/child"
+    (working_child / "lib.py").write_text("v2\n")
+    new_child_head = commit(working_child, "v2")
+
+    captured = _git.capture(repo)
+    assert captured.head_commit == head
+    assert captured.base_commit == head
+    assert b"\x1b[" not in captured.patch
+    assert f"+Subproject commit {new_child_head}".encode() in captured.patch
+
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", str(repo), str(clone))
+    git(clone, "checkout", captured.base_commit)
+    git(clone, "apply", "--index", data=captured.patch)
+    assert (clone / "main.py").read_text() == "v2\n"
+
+
+def test_untracked_nested_git_repo_is_rejected(tmp_path: Path) -> None:
+    repo = init(tmp_path / "repo")
+    (repo / "main.py").write_text("v1\n")
+    commit(repo, "init")
+
+    nested = init(repo / "nested")
+    with pytest.raises(RuntimeError, match=r"Untracked nested Git repository.*nested"):
+        _git.capture(repo)
+
+    (nested / "x.py").write_text("x = 1\n")
+    commit(nested, "nested commit")
+    with pytest.raises(RuntimeError, match=r"Untracked nested Git repository.*nested"):
+        _git.capture(repo)
+
+
+def test_staged_submodule_missing_git_dir_is_rejected(tmp_path: Path) -> None:
+    child = init(tmp_path / "child")
+    (child / "lib.py").write_text("v1\n")
+    commit(child, "v1")
+
+    repo = init(tmp_path / "repo")
+    (repo / "main.py").write_text("v1\n")
+    commit(repo, "init")
+    git(repo, "submodule", "add", str(child), "deps/child")
+    (repo / "deps/child/.git").unlink()
+    with pytest.raises(RuntimeError, match=r"Dirty submodule.*deps/child"):
+        _git.capture(repo)

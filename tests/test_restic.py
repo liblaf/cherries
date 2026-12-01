@@ -37,7 +37,6 @@ def _make_chain_run(
     artifacts: dict[str, list[dict[str, Any]]] = {
         "inputs": [],
         "outputs": [],
-        "figs": [],
     }
     for role, files in (("inputs", inputs or {}), ("outputs", outputs or {})):
         for name, payload in sorted(files.items()):
@@ -61,7 +60,8 @@ def _make_chain_run(
             "end-time": "2026-11-15 08:01:00+08:00",
             "tags": list(tags or []),
             "params": {},
-            "commit": "a" * 40,
+            "base-commit": "a" * 40,
+            "head-commit": "a" * 40,
             "metadata": {},
             "artifacts": artifacts,
         },
@@ -287,6 +287,8 @@ def test_restic_store_command_builder_respects_password_env(
 
     with pytest.raises(ValueError, match="Invalid Restic project tag"):
         ResticStore(tmp_path / "archive", "bad,name")
+    with pytest.raises(ValueError, match="must not be empty"):
+        ResticStore("")
 
 
 def test_latest_snapshots_orders_rfc3339_timestamps_across_offsets(
@@ -324,3 +326,54 @@ def test_latest_snapshots_orders_rfc3339_timestamps_across_offsets(
     )
     by_run = {snap.run_id: snap.snapshot_id for snap in store.latest_snapshots()}
     assert by_run == {"r1": "newer-z", "r2": "half-second-later"}
+
+
+def test_remote_rejects_unfinished_and_breaks_timestamp_ties_deterministically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ResticStore(tmp_path / "archive", "study")
+    with pytest.raises(ValueError, match="--unfinished"):
+        store.list_metadata(unfinished=True)
+    with pytest.raises(ValueError, match="--unfinished"):
+        store.prune(tags=["selected"], unfinished=True)
+
+    tied = [
+        {
+            "id": "bbbb",
+            "time": "2026-11-22T09:00:00Z",
+            "tags": ["cherries", "project:study", "run:r1"],
+        },
+        {
+            "id": "aaaa",
+            "time": "2026-11-22T09:00:00Z",
+            "tags": ["cherries", "project:study", "run:r1"],
+        },
+    ]
+    for order in (tied, list(reversed(tied))):
+        monkeypatch.setattr(
+            store,
+            "_run",
+            lambda *_args, payload=order, **_kwargs: subprocess.CompletedProcess(
+                ["restic"], 0, stdout=json.dumps(payload).encode("utf-8"), stderr=b""
+            ),
+        )
+        assert store.latest_snapshots()[0].snapshot_id == "bbbb"
+
+
+@needs_restic
+def test_pull_rejects_broken_symlink_conflict_without_overwrite(
+    repo: Path, saved: Path, tmp_path: Path
+) -> None:
+    local = LocalStore(repo)
+    remote = ResticStore(tmp_path / "restic", repo.name)
+    remote.push(local.get(saved.name))
+    local.get(saved.name).remove()
+
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.symlink_to(tmp_path / "dangling-target")
+    with pytest.raises(FileExistsError):
+        remote.pull(saved.name, local)
+    restored = remote.pull(saved.name, local, overwrite=True)
+    assert restored == saved
+    assert not restored.is_symlink()
+    local.get(saved.name).verify()

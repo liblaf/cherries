@@ -7,24 +7,26 @@ description: Record and analyze Python experiments with Cherries local runs, dif
 
 Read the study README and existing run README/reports before continuing research.
 Use `<repo>/exp/YYYY/mm/dd/<study>/src/<script>.py`, with working inputs/outputs
-in `data/`, figures in `figs/` and debug intermediates in `tmp/`. Define all
-parameters in the script using `cherries.BaseConfig`, and end with
-`cherries.run(main)`. `input`/`output`/`fig` return absolute paths inside
-`data/` or `figs/`; `tmp` uses `tmp/` and is never collected. Ignore `data/`,
-`figs/`, `tmp/` and repository `cherries/` in Git.
+in `data/`, figures and report media in `assets/`, and debug intermediates in
+`tmp/`. Define all parameters in the script using `cherries.BaseConfig`, and end
+with `cherries.run(main)`. `input`/`output` return absolute paths inside
+`data/`; `tmp` uses `tmp/` and is never collected. Ignore `assets/`, `data/`,
+`tmp/` and repository `cherries/` in Git.
 
 During normal recording, Cherries checks Git state at `start()` and captures
-`HEAD` plus optional `src/diff.patch` at `end()` (excluding `cherries/` and
-study `data/`/`figs/`/`tmp/`), without touching `HEAD`, branches or the staging
-index. Dirty Git LFS files and dirty Git submodules are rejected; committed LFS
-files and clean submodules are allowed. Use `DEBUG=1 python src/10-run.py` to
-run once without recording or requiring Git.
+`base-commit` (`merge-base` against `origin/HEAD`, `origin/main`, `main`, or
+`HEAD`), `head-commit` (`HEAD`), and optional `src/diff.patch` against
+`base-commit` at `end()` (excluding `cherries/` and study `assets/`/`data/`/`tmp/`),
+without touching `HEAD`, branches or the staging index. Dirty Git LFS files,
+dirty or unborn Git submodules, and untracked nested Git repositories are
+rejected; committed LFS files and clean submodules are allowed. Use
+`DEBUG=1 python src/10-run.py` to run once without recording or requiring Git.
 
 Local runs live in `<repo>/cherries/runs/YYYY/mm/dd/<UUIDv7>[.tmp]/` (date taken
 strictly from `run.yaml` `start-time`). Because local runs are ordinary folders,
 use `cherries path RUN` to locate a run for direct `ls`/`cp`/reading,
 `cherries list`/`show` to query metadata, `cherries edit` for
-descriptions/tags/metadata, and `cherries add` for post-run `figs/`, `assets/`,
+descriptions/tags/metadata, and `cherries add` for post-run `assets/`,
 `reports/`, `README.md` or `README.html`.
 
 Maintain the study README and each run's `README.md` (or `README.html` for

@@ -29,7 +29,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(path, "config", "user.name", "Test")
     git(path, "config", "user.email", "test@example.com")
     (path / ".gitignore").write_text(
-        "cherries/\nexp/**/data/\nexp/**/figs/\nexp/**/tmp/\n"
+        "cherries/\nexp/**/assets/\nexp/**/data/\nexp/**/tmp/\n"
     )
     git(path, "add", ".gitignore")
     git(path, "commit", "-m", "initial source")
@@ -65,7 +65,6 @@ def main():
     tree = cherries.output("bundle")
     (tree / "nested/empty").mkdir(parents=True)
     (tree / "nested/data.bin").write_bytes(b"tree data")
-    cherries.fig("loss.png").write_bytes(b"figure")
 if __name__ == "__main__":
     cherries.run(main, name="record", description="initial", tags=["baseline"])
 """,

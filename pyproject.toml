@@ -13,8 +13,10 @@ authors = [
 keywords = [
   "experiment-tracking",
   "git",
+  "parquet",
   "pydantic",
-  "reproducibility"
+  "reproducibility",
+  "restic"
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -79,6 +81,7 @@ ignore = ["W002"]
 
 [tool.coverage.run]
 branch = true
+patch = ["subprocess"]
 source = ["src"]
 
 [tool.hatch.build.hooks.vcs]

@@ -1,8 +1,8 @@
 # Copyright (c) 2026 liblaf
 """Save as <study>/src/10-run.py; prepare data/mesh.vtu; run python src/10-run.py.
 
-Registered paths stay inside study/data or study/figs. Saved copies are recorded
-in run.yaml.artifacts with relative names, SHA-256 digests and byte sizes.
+Registered paths stay inside study/data. Saved copies are recorded in
+run.yaml.artifacts with relative names, SHA-256 digests and byte sizes.
 tmp paths stay inside study/tmp and are never saved in a run. For execution
 without recording, use DEBUG=1 python src/10-run.py; run returns None.
 """

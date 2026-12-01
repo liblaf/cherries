@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from liblaf.cherries._io import run_relative_path, write_yaml
-from liblaf.cherries._storage import LocalStore, resolve_lineage
+from liblaf.cherries import _io
+from liblaf.cherries._io import copy, run_relative_path, uuid7, write_yaml
+from liblaf.cherries._storage import LocalStore, matches_filters, resolve_lineage
 
 
 def _make_run(
@@ -22,7 +26,6 @@ def _make_run(
     tags: list[str] | None = None,
     inputs: dict[str, bytes] | None = None,
     outputs: dict[str, bytes] | None = None,
-    figs: dict[str, bytes] | None = None,
     unfinished: bool = False,
 ) -> Path:
     suffix = ".tmp" if unfinished else ""
@@ -33,12 +36,10 @@ def _make_run(
     artifacts: dict[str, list[dict[str, Any]]] = {
         "inputs": [],
         "outputs": [],
-        "figs": [],
     }
     for role, files in (
         ("inputs", inputs or {}),
         ("outputs", outputs or {}),
-        ("figs", figs or {}),
     ):
         for name, payload in sorted(files.items()):
             target = directory / role / name
@@ -61,7 +62,8 @@ def _make_run(
             "end-time": None if unfinished else start_time,
             "tags": list(tags or []),
             "params": {},
-            "commit": None if unfinished else "a" * 40,
+            "base-commit": None if unfinished else "a" * 40,
+            "head-commit": None if unfinished else "a" * 40,
             "metadata": {},
             "artifacts": artifacts,
         },
@@ -87,28 +89,24 @@ def test_local_edit_add_and_verify(repo: Path, saved: Path, tmp_path: Path) -> N
     attachment = tmp_path / "attachment"
     (attachment / "nested/empty").mkdir(parents=True)
     (attachment / "nested/file.txt").write_text("attachment")
+    (attachment / "nested/a.lfs").write_bytes(b"literal suffix")
+    (attachment / "nested/zero").write_bytes(b"")
     run.add(attachment, "assets/attachment")
     assert (run.directory / "assets/attachment/nested/file.txt").read_text() == (
         "attachment"
     )
-    assert not (run.directory / "assets/attachment/nested/empty").exists()
-
-    figures = tmp_path / "figures"
-    (figures / "nested/empty").mkdir(parents=True)
-    (figures / "nested/a.lfs").write_bytes(b"literal suffix")
-    (figures / "nested/zero").write_bytes(b"")
-    run.add(figures, "figs/bundle")
-    assert (run.directory / "figs/bundle/nested/a.lfs").read_bytes() == (
+    assert (run.directory / "assets/attachment/nested/a.lfs").read_bytes() == (
         b"literal suffix"
     )
-    assert (run.directory / "figs/bundle/nested/zero").read_bytes() == b""
-    assert not (run.directory / "figs/bundle/nested/empty").exists()
+    assert (run.directory / "assets/attachment/nested/zero").read_bytes() == b""
+    assert not (run.directory / "assets/attachment/nested/empty").exists()
 
     # Extra freeform notes in the run directory are allowed.
     (run.directory / "notes.txt").write_text("freeform note\n")
 
-    with pytest.raises(ValueError, match="fixed"):
-        run.add(attachment / "nested/file.txt", "outputs/result.txt")
+    for forbidden in ("outputs/result.txt", "figs/loss.png"):
+        with pytest.raises(ValueError, match="fixed"):
+            run.add(attachment / "nested/file.txt", forbidden)
     run.verify()
 
 
@@ -167,9 +165,7 @@ def test_verify_checks_log_and_date_mismatch_before_payloads(
     original_open = Path.open
 
     def no_payload_open(path: Path, *args: Any, **kwargs: Any) -> Any:
-        assert not any(
-            saved / role in path.parents for role in ("inputs", "outputs", "figs")
-        )
+        assert not any(saved / role in path.parents for role in ("inputs", "outputs"))
         return original_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", no_payload_open)
@@ -206,7 +202,7 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     store = LocalStore(repo)
     mesh = b"mesh bytes v1"
     sim = b"simulation bytes v1"
-    fig = b"paper figure bytes"
+    report_data = b"final summary table"
     garbage = b"discarded branch bytes"
 
     _make_run(store, "run-a", outputs={"mesh.vtu": mesh})
@@ -216,7 +212,7 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
         "run-c",
         tags=["selected"],
         inputs={"sim.vtu": sim, "empty.txt": b""},
-        figs={"fig1.png": fig},
+        outputs={"summary.csv": report_data},
     )
     _make_run(store, "run-dead", outputs={"empty.txt": b"", "trash.vtu": garbage})
     pending = _make_run(store, "run-wip", unfinished=True)
@@ -258,24 +254,21 @@ def test_edit_and_add_reject_unfinished_runs_and_validate_before_copy(
 ) -> None:
     store = LocalStore(repo)
     pending = _make_run(store, "wip", unfinished=True)
-    fig = tmp_path / "plot.png"
-    fig.write_bytes(b"img")
+    asset = tmp_path / "plot.png"
+    asset.write_bytes(b"img")
     with pytest.raises(ValueError, match="unfinished"):
         store.get(pending).edit(description="nope")
     with pytest.raises(ValueError, match="unfinished"):
-        store.get(pending).add(fig, "figs/plot.png")
-    assert not (pending / "figs/plot.png").exists()
+        store.get(pending).add(asset, "assets/plot.png")
+    assert not (pending / "assets/plot.png").exists()
 
-    # Bare directory targets, directory reports, and fig conflicts fail cleanly.
+    # Bare directory targets and directory reports fail cleanly.
     run = store.get(saved.name)
-    for bad_target in ("figs", "assets", "reports"):
+    for bad_target in ("figs", "figs/plot.png", "assets", "reports"):
         with pytest.raises(ValueError, match="invalid"):
-            run.add(fig, bad_target)
+            run.add(asset, bad_target)
     with pytest.raises(ValueError, match="directory"):
         run.add(tmp_path, "README.md")
-    with pytest.raises(ValueError, match="conflict"):
-        run.add(fig, "figs/loss.png/nested.png")
-    assert (saved / "figs/loss.png").read_bytes() == b"figure"
 
 
 def test_local_get_supports_ids_unfinished_ids_paths_and_detects_ambiguity(
@@ -326,10 +319,159 @@ def test_local_list_metadata_filters_limits_and_rejects_corrupt_yaml(
     with pytest.raises(TypeError, match="YAML mapping"):
         local.get(saved).verify()
 
-    # RunMeta requires canonical hyphenated keys and explicit commit field.
+    # RunMeta requires canonical hyphenated keys and explicit base/head commit fields.
     bad = local.get(_make_run(local, "bad-meta", unfinished=True))
     data = bad.metadata
-    del data["commit"]
+    del data["head-commit"]
     write_yaml(bad.directory / "run.yaml", data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         bad.verify()
+
+    half_set = local.get(_make_run(local, "half-commit", unfinished=True))
+    half_data = half_set.metadata
+    half_data["head-commit"] = "a" * 40
+    write_yaml(half_set.directory / "run.yaml", half_data)
+    with pytest.raises(ValueError, match="both be set or both be null"):
+        half_set.verify()
+
+    null_desc = local.get(_make_run(local, "null-desc", unfinished=True))
+    null_desc_data = {**null_desc.metadata, "description": None}
+    write_yaml(null_desc.directory / "run.yaml", null_desc_data)
+    with pytest.raises(ValueError, match="description must be a string or omitted"):
+        null_desc.verify()
+
+    # Duplicate and file/directory conflicting artifact names fail validation.
+    conflict = local.get(_make_run(local, "conflict-meta", unfinished=True))
+    conflict_data = conflict.metadata
+    conflict_data["artifacts"]["outputs"] = [
+        {"name": "a", "sha256": "0" * 64, "size": 0},
+        {"name": "a/b", "sha256": "0" * 64, "size": 0},
+    ]
+    write_yaml(conflict.directory / "run.yaml", conflict_data)
+    with pytest.raises(ValueError, match="conflict"):
+        conflict.verify()
+    conflict_data["artifacts"]["outputs"] = [
+        {"name": "a", "sha256": "0" * 64, "size": 0},
+        {"name": "a", "sha256": "0" * 64, "size": 0},
+    ]
+    write_yaml(conflict.directory / "run.yaml", conflict_data)
+    with pytest.raises(ValueError, match="Duplicate"):
+        conflict.verify()
+
+
+def test_uuid7_is_monotonic_and_rfc9562_valid_across_carries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_io, "_last_ms", 1_700_000_000_000)
+    monkeypatch.setattr(_io, "_last_rand", (1 << 74) - 2)
+    monkeypatch.setattr(_io.time, "time_ns", lambda: 1_700_000_000_000 * 1_000_000)
+    ids = [uuid7() for _ in range(4)]
+    assert ids == sorted(ids)
+    assert len(set(ids)) == 4
+    for raw in ids:
+        parsed = uuid.UUID(raw)
+        assert parsed.version == 7
+        assert parsed.variant == uuid.RFC_4122
+
+
+def test_copy_falls_back_from_reflink_and_fails_fast_on_missing_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"payload")
+    destination = tmp_path / "nested/dst.bin"
+
+    def unsupported(*_args: Any, **_kwargs: Any) -> int:
+        raise OSError(errno.EOPNOTSUPP, "reflink unsupported")
+
+    monkeypatch.setattr(fcntl, "ioctl", unsupported)
+    copy(source, destination)
+    assert destination.read_bytes() == b"payload"
+
+    missing_dst = tmp_path / "never-created/file.bin"
+    with pytest.raises(FileNotFoundError):
+        copy(tmp_path / "missing.bin", missing_dst)
+    assert not missing_dst.parent.exists()
+
+
+def test_matches_filters_uses_strict_json_equality_for_booleans() -> None:
+    metadata = {
+        "run-name": "run",
+        "tags": ["a"],
+        "params": {
+            "flag": True,
+            "off": False,
+            "count": 1,
+            "zero": 0,
+            "nested": {"flag": True, "items": [1, False]},
+        },
+    }
+    assert matches_filters(metadata, params=[("flag", True), ("count", 1.0)])
+    assert not matches_filters(metadata, params=[("flag", 1)])
+    assert not matches_filters(metadata, params=[("off", 0)])
+    assert not matches_filters(metadata, params=[("count", True)])
+    assert not matches_filters(metadata, params=[("zero", False)])
+    assert matches_filters(
+        metadata, params=[("nested", {"flag": True, "items": [1.0, False]})]
+    )
+    assert not matches_filters(
+        metadata, params=[("nested", {"flag": 1, "items": [1, 0]})]
+    )
+
+
+def test_edit_order_add_edge_cases_and_verify_symlink_rejection(
+    repo: Path, saved: Path, tmp_path: Path
+) -> None:
+    local = LocalStore(repo)
+    run = local.get(saved.name)
+
+    run.edit(clear_description=True)
+    assert "description" not in run.metadata
+    run.edit(description="restored")
+    keys = list(run.metadata)
+    assert keys.index("description") == keys.index("run-name") + 1
+    assert keys[-1] == "artifacts"
+
+    with pytest.raises(ValueError, match="both description and clear_description"):
+        run.edit(description="x", clear_description=True)
+    with pytest.raises(TypeError, match="add_tags"):
+        run.edit(add_tags="selected")
+
+    # Missing source, file/dir replacement, self-nesting, and symlinked subdir copy.
+    with pytest.raises(FileNotFoundError):
+        run.add(tmp_path / "missing.png", "assets/sub/missing.png")
+    assert not (saved / "assets/sub").exists()
+    plot = tmp_path / "plot.png"
+    plot.write_bytes(b"img")
+    run.add(plot, "assets/loss.png")
+    other_dir = tmp_path / "other-dir"
+    other_dir.mkdir()
+    with pytest.raises(ValueError, match="replace existing file"):
+        run.add(other_dir, "assets/loss.png")
+    with pytest.raises(ValueError, match="invalid"):
+        run.add(tmp_path / "missing.png", "assets/a\\b.png")
+
+    linked_target = tmp_path / "linked-assets"
+    linked_target.mkdir()
+    (linked_target / "plot.png").write_bytes(b"linked")
+    wrapper = tmp_path / "wrapper"
+    wrapper.mkdir()
+    (wrapper / "sub").symlink_to(linked_target, target_is_directory=True)
+    run.add(wrapper, "assets/from-link")
+    assert (saved / "assets/from-link/sub/plot.png").read_bytes() == b"linked"
+    assert not (saved / "assets/from-link/sub").is_symlink()
+    run.verify()
+
+    with pytest.raises(ValueError, match="into itself"):
+        run.add(saved / "assets", "assets/nested")
+
+    # Symlinks inside local artifacts and invalid diff.patch fail verify.
+    (saved / "outputs/link.txt").symlink_to(saved / "outputs/result.txt")
+    with pytest.raises(ValueError, match="Symlink"):
+        run.verify()
+    (saved / "outputs/link.txt").unlink()
+
+    (saved / "src/diff.patch").unlink(missing_ok=True)
+    (saved / "src/diff.patch").mkdir()
+    with pytest.raises(ValueError, match=r"diff\.patch"):
+        run.verify()

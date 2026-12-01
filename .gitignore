@@ -41,6 +41,6 @@ _version.py
 
 # Local experiment files
 /cherries/
+/exp/**/assets/
 /exp/**/data/
-/exp/**/figs/
 /exp/**/tmp/

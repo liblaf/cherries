@@ -16,8 +16,8 @@
 ## Experiments as files
 
 Cherries records Python experiments in ordinary local folders: end-of-run
-`inputs/`/`outputs/`/`figs/` copies (using Linux reflinks when available), the
-entry script plus `src/diff.patch` against `HEAD`, logs and Parquet metrics.
+`inputs/`/`outputs/` copies (using Linux reflinks when available), the entry
+script plus `src/diff.patch` against `base-commit`, logs and Parquet metrics.
 Remote archiving delegates deduplication, locking, verification and GC to
 [Restic](https://restic.net/), storing one tagged snapshot per run.
 
@@ -35,14 +35,14 @@ project/
   .git/
   exp/2026/11/15/example/
     README.md
+    assets/                  # figures and report media
     src/10-run.py
     data/                    # inputs and outputs
-    figs/                    # figures
     tmp/                     # debug intermediates; never saved
   cherries/runs/YYYY/mm/dd/  # saved local runs, partitioned by start date
 ```
 
-Ignore `cherries/` and each study's `data/`, `figs/` and `tmp/` in Git:
+Ignore `cherries/` and each study's `assets/`, `data/` and `tmp/` in Git:
 
 ```python
 from pathlib import Path
@@ -81,7 +81,7 @@ cherries show RUN
 cherries path RUN
 cherries edit RUN --description 'Result checked' --add-tag selected
 cherries add RUN analysis.md --as README.md
-cherries add RUN figs/loss.png --as figs/loss.png
+cherries add RUN assets/loss.png --as assets/loss.png
 cherries lineage --tag selected
 cherries prune --tag selected --dry-run
 cherries verify RUN
@@ -109,9 +109,8 @@ for exact formats and options.
 ```bash
 uv sync
 uv run pytest
-uv run ruff check .
-uv run lint-imports
-uv run zensical build
+mise run lint
+mise run docs:build
 ```
 
 ## License

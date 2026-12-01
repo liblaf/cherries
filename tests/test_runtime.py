@@ -25,7 +25,7 @@ FIELDS = {
 
 def _assert_artifacts(directory: Path, expected: dict[str, dict[str, bytes]]) -> None:
     artifacts = read_yaml(directory / "run.yaml")["artifacts"]
-    assert set(artifacts) == {"inputs", "outputs", "figs"}
+    assert set(artifacts) == {"inputs", "outputs"}
     for role in artifacts:
         entries = artifacts[role]
         assert isinstance(entries, list)
@@ -81,7 +81,6 @@ def main(cfg: Config):
     assert cfg.source == cherries.input("input.txt")
     cfg.source.write_text("end of execution")
     cfg.output.write_text("answer")
-    cherries.fig("loss.png").write_bytes(b"figure")
     print("python stdout")
     print("python stderr", file=sys.stderr)
     os.write(1, b"native stdout\\n")
@@ -115,7 +114,8 @@ if __name__ == "__main__":
     )
     assert metadata["project-id"] == repo.name
     assert metadata["run-name"] == "10-run"
-    assert metadata["commit"] == head
+    assert metadata["base-commit"] == head
+    assert metadata["head-commit"] == head
     assert uuid.UUID(metadata["run-id"]).version == 7
     assert metadata["params"] == {
         "scale": 0.25,
@@ -129,7 +129,6 @@ if __name__ == "__main__":
         {
             "inputs": {"input.txt": b"end of execution"},
             "outputs": {"nested/result.txt": b"answer"},
-            "figs": {"loss.png": b"figure"},
         },
     )
     assert sorted(p.name for p in (directory / "src").iterdir()) == [
@@ -199,6 +198,37 @@ if __name__ == "__main__":
     LocalStore(repo).get(directory.name).verify()
 
 
+def test_feature_branch_records_head_and_durable_base_commit(repo: Path) -> None:
+    git(repo, "checkout", "-B", "main")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-b", "study/branch-exp")
+    entry = repo / "exp/2026/11/15/example/src/10-run.py"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(
+        """from liblaf import cherries
+def main():
+    cherries.output("result.txt").write_text("branch")
+if __name__ == "__main__":
+    print(cherries.run(main))
+"""
+    )
+    git(repo, "add", str(entry))
+    git(repo, "commit", "-m", "branch script")
+    head = git(repo, "rev-parse", "HEAD")
+
+    result = execute(repo, entry.read_text())
+    directory = Path(result.stdout.strip())
+    metadata = read_yaml(directory / "run.yaml")
+    assert metadata["base-commit"] == base
+    assert metadata["head-commit"] == head
+    assert (directory / "src/diff.patch").is_file()
+    assert (
+        "exp/2026/11/15/example/src/10-run.py"
+        in (directory / "src/diff.patch").read_text()
+    )
+    LocalStore(repo).get(directory.name).verify()
+
+
 def test_registered_directories_have_relative_file_manifests(repo: Path) -> None:
     study = repo / "exp/2026/11/15/example"
     source = study / "data/meshes"
@@ -219,9 +249,6 @@ def main(cfg: Config):
     (cfg.export / "nested/empty").mkdir(parents=True)
     (cfg.export / "nested/result.lfs").write_bytes(b"computed mesh")
     (cfg.export / "empty.bin").write_bytes(b"")
-    panels = cherries.fig("panels")
-    (panels / "nested/empty").mkdir(parents=True)
-    (panels / "nested/result.png").write_bytes(b"rendered figure")
 
 if __name__ == "__main__":
     print(cherries.run(main))
@@ -236,10 +263,9 @@ if __name__ == "__main__":
                 "export/nested/result.lfs": b"computed mesh",
                 "export/empty.bin": b"",
             },
-            "figs": {"panels/nested/result.png": b"rendered figure"},
         },
     )
-    for role in ("inputs", "outputs", "figs"):
+    for role in ("inputs", "outputs"):
         assert all(
             any(path.iterdir())
             for path in (directory / role).rglob("*")
@@ -303,7 +329,8 @@ if __name__ == "__main__":
     assert run.directory.suffix == ".tmp"
     assert (run.directory / "outputs/partial.txt").read_text() == "partial"
     assert "experiment failed" in (run.directory / "run.log").read_text()
-    assert run.metadata["commit"]
+    assert run.metadata["base-commit"]
+    assert run.metadata["head-commit"]
     assert set(run.metadata) == FIELDS
     _assert_artifacts(run.directory, {"outputs": {"partial.txt": b"partial"}})
     run.verify()
@@ -333,6 +360,7 @@ if __name__ == "__main__":
     }
     assert not hasattr(cherries, "Input")
     assert not hasattr(cherries, "Store")
+    assert not hasattr(cherries, "fig")
     assert not hasattr(cherries, "upload")
 
 
@@ -436,7 +464,7 @@ def main():
     assert pending.parent == repo / "cherries/runs" / {date_path!r} / (metadata["run-id"] + ".tmp")
     assert metadata["start-time"] == {start_time!r}
     assert metadata["end-time"] is None
-    assert metadata["artifacts"] == {{"inputs": [], "outputs": [], "figs": []}}
+    assert metadata["artifacts"] == {{"inputs": [], "outputs": []}}
     LocalStore(repo).get(pending.parent).verify()
     if {mode!r} != "recording-failure":
         result.write_text("result")
@@ -496,7 +524,7 @@ def main(cfg: Config):
             pass
         else:
             raise AssertionError(f"tmp accepted an escaping path: {path}")
-    for fn in (cherries.input, cherries.output, cherries.fig):
+    for fn in (cherries.input, cherries.output):
         try:
             fn(".")
         except ValueError:
@@ -578,7 +606,6 @@ def main(cfg: Config):
     assert cherries.get_step() == 7
     cfg.result.write_text("debug result")
     cfg.intermediate.write_text("debug intermediate")
-    cherries.fig("nested/figure.png").write_bytes(b"debug figure")
     print("python stdout")
     print("python stderr", file=sys.stderr)
     os.write(1, b"native stdout\\n")
@@ -610,7 +637,6 @@ if __name__ == "__main__":
     assert git(repo, "rev-parse", "HEAD") == head
     assert (repo / ".git/index").read_bytes() == index
     assert (study / "data/nested/result.txt").read_text() == "debug result"
-    assert (study / "figs/nested/figure.png").read_bytes() == b"debug figure"
     assert (study / "tmp/debug/nested.txt").read_text() == "debug intermediate"
 
 
@@ -683,3 +709,176 @@ def test_lifecycle_helpers_require_an_active_run() -> None:
         cherries.get_step()
     with pytest.raises(RuntimeError, match="No active Cherries run"):
         cherries.end()
+    with pytest.raises(RuntimeError, match="No active Cherries run"):
+        cherries.log_metrics({})
+
+
+def test_start_validation_and_canonical_key_order(repo: Path) -> None:
+    # Invalid tags or unserializable params fail before creating cherries/.
+    bad_tags = execute(
+        repo,
+        """from liblaf import cherries
+cherries.start(tags="selected")
+""",
+        check=False,
+    )
+    assert bad_tags.returncode != 0
+    assert "TypeError" in bad_tags.stderr
+    assert not (repo / "cherries").exists()
+
+    bad_params = execute(
+        repo,
+        """from liblaf import cherries
+cherries.start(params={"bad": object()})
+""",
+        check=False,
+    )
+    assert bad_params.returncode != 0
+    assert not (repo / "cherries").exists()
+
+    # Double start fails in DEBUG=1 too.
+    double_debug = execute(
+        repo,
+        """import os
+from liblaf import cherries
+os.environ["DEBUG"] = "1"
+cherries.start()
+cherries.start()
+""",
+        check=False,
+    )
+    assert double_debug.returncode != 0
+    assert "already active" in double_debug.stderr
+
+    # description is written in canonical position right after run-name.
+    ok = execute(
+        repo,
+        """from liblaf import cherries
+def main():
+    pass
+if __name__ == "__main__":
+    print(cherries.run(main, description="ordered"))
+""",
+    )
+    directory = Path(ok.stdout.strip())
+    keys = list(read_yaml(directory / "run.yaml"))
+    assert keys.index("description") == keys.index("run-name") + 1
+    assert keys[-1] == "artifacts"
+
+
+def test_symlinked_study_data_root_and_run_signature_checks(
+    repo: Path, tmp_path: Path
+) -> None:
+    external_data = tmp_path / "external-data"
+    external_data.mkdir()
+    (external_data / "input.txt").write_text("from symlinked data")
+    study = repo / "exp/2026/11/15/example"
+    study.mkdir(parents=True)
+    (study / "data").symlink_to(external_data, target_is_directory=True)
+
+    result = execute(
+        repo,
+        """from pathlib import Path
+from liblaf import cherries
+
+class Config(cherries.BaseConfig):
+    source: Path = cherries.input("input.txt")
+    out: Path = cherries.output("out.txt")
+
+def main(cfg: Config):
+    cfg.out.write_text(cfg.source.read_text() + "!")
+
+if __name__ == "__main__":
+    print(cherries.run(main))
+""",
+    )
+    directory = Path(result.stdout.strip())
+    _assert_artifacts(
+        directory,
+        {
+            "inputs": {"input.txt": b"from symlinked data"},
+            "outputs": {"out.txt": b"from symlinked data!"},
+        },
+    )
+    LocalStore(repo).get(directory.name).verify()
+
+    for bad_main in (
+        "def main(cfg): pass",
+        "def main(cfg: int): pass",
+        "def main(a: int, b: int): pass",
+        "def main(*, cfg: cherries.BaseConfig): pass",
+    ):
+        failed = execute(
+            repo,
+            f"""import os
+from liblaf import cherries
+os.environ["DEBUG"] = "1"
+{bad_main}
+cherries.run(main)
+""",
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert "TypeError" in failed.stderr
+
+    kw_default = execute(
+        repo,
+        """import os
+from liblaf import cherries
+os.environ["DEBUG"] = "1"
+def main(*, flag: bool = False):
+    print("ran", flag)
+assert cherries.run(main) is None
+""",
+    )
+    assert kw_default.stdout.strip() == "ran False"
+
+
+def test_metrics_validation_is_atomic_and_partial_artifact_failure_verifies(
+    repo: Path,
+) -> None:
+    result = execute(
+        repo,
+        """from liblaf import cherries
+
+def main():
+    cherries.log_metric("ok", 1.5)
+    for bad in (
+        lambda: cherries.set_step(True),
+        lambda: cherries.log_metric("flag", True),
+        lambda: cherries.log_metrics({"good": 1.0, "bad": True}),
+        lambda: cherries.log_metric("step", 1.0, step=True),
+        lambda: cherries.log_metric("ts", 1.0, timestamp_ms=True),
+    ):
+        try:
+            bad()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("Expected TypeError")
+
+if __name__ == "__main__":
+    print(cherries.run(main))
+""",
+    )
+    directory = Path(result.stdout.strip())
+    frame = pl.read_parquet(directory / "metrics.parquet")
+    assert frame["key"].to_list() == ["ok"]
+
+    # When one registered output exists and a second is missing, .tmp stays verifiable.
+    failed = execute(
+        repo,
+        """from liblaf import cherries
+def main():
+    cherries.output("a.txt").write_text("present")
+    cherries.output("b.txt")
+if __name__ == "__main__":
+    cherries.run(main)
+""",
+        check=False,
+    )
+    assert failed.returncode != 0
+    assert "FileNotFoundError" in failed.stderr
+    (unfinished,) = LocalStore(repo).runs(unfinished=True)
+    _assert_artifacts(unfinished.directory, {"outputs": {"a.txt": b"present"}})
+    unfinished.verify()

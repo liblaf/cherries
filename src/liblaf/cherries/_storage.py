@@ -18,10 +18,10 @@ from . import _git
 from ._io import (
     ARTIFACT_ROLES,
     ArtifactEntry,
-    collect_artifacts,
     copy,
     identity,
-    mutable,
+    is_valid_relpath,
+    ordered_metadata,
     read_yaml,
     run_relative_path,
     validate_metadata,
@@ -31,6 +31,20 @@ from ._runtime import METRIC_SCHEMA
 
 _DATE_PATTERN = "????/??/??"
 _RUN_PATTERN = _DATE_PATTERN + "/*/run.yaml"
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(left[k], right[k]) for k in left
+        )
+    return bool(left == right)
 
 
 def matches_filters(
@@ -44,7 +58,7 @@ def matches_filters(
     return (
         all(tag in metadata["tags"] for tag in tags)
         and all(
-            key in metadata["params"] and metadata["params"][key] == value
+            key in metadata["params"] and _json_equal(metadata["params"][key], value)
             for key, value in params
         )
         and (
@@ -59,10 +73,9 @@ def matches_filters(
 def _producers(records: Mapping[str, Mapping[str, Any]]) -> dict[str, set[str]]:
     producers: dict[str, set[str]] = defaultdict(set)
     for run_id, metadata in records.items():
-        for role in ("outputs", "figs"):
-            for entry in metadata["artifacts"][role]:
-                if entry["size"] > 0:
-                    producers[entry["sha256"]].add(run_id)
+        for entry in metadata["artifacts"]["outputs"]:
+            if entry["size"] > 0:
+                producers[entry["sha256"]].add(run_id)
     return producers
 
 
@@ -291,6 +304,15 @@ class RunRecord:
         unset_metadata: Sequence[str] = (),
     ) -> Path:
         self._require_completed()
+        if description is not None and clear_description:
+            raise ValueError("Cannot pass both description and clear_description")
+        for field_name, values in (
+            ("add_tags", add_tags),
+            ("remove_tags", remove_tags),
+            ("unset_metadata", unset_metadata),
+        ):
+            if isinstance(values, str):
+                raise TypeError(f"{field_name} must be a sequence of strings, not str")
         data = self.metadata
         if name is not None:
             data["run-name"] = name
@@ -306,6 +328,7 @@ class RunRecord:
         data["metadata"].update(metadata or {})
         for key in unset_metadata:
             data["metadata"].pop(key, None)
+        data = ordered_metadata(data)
         validate_metadata(data, expected_run_id=self.directory.name, unfinished=False)
         write_yaml(self.directory / "run.yaml", data)
         return self.directory
@@ -313,59 +336,26 @@ class RunRecord:
     def add(self, source: Path, target: str) -> Path:
         self._require_completed()
         logical = Path(target)
-        if (
-            not logical.parts
-            or logical.is_absolute()
-            or ".." in logical.parts
-            or logical.as_posix() != target
-            or not mutable(target)
-        ):
+        is_mutable = (
+            len(logical.parts) >= 2 and logical.parts[0] in {"assets", "reports"}
+        ) or target in {"README.md", "README.html"}
+        if not is_valid_relpath(target) or not is_mutable:
             raise ValueError(
                 f"Execution files are fixed or target is invalid: {target}"
             )
         source = source.resolve()
+        if not source.exists():
+            raise FileNotFoundError(source)
         if target in {"README.md", "README.html"} and source.is_dir():
             raise ValueError(f"Report target must be a file, not a directory: {target}")
         destination = self.directory / logical
-        if logical.parts[0] != "figs":
-            return copy(source, destination)
-        fig_target = Path(*logical.parts[1:])
-        planned_names = (
-            [
-                (fig_target / f.relative_to(source)).as_posix()
-                for f in source.rglob("*")
-                if f.is_file()
-            ]
-            if source.is_dir()
-            else [fig_target.as_posix()]
-        )
-        data = self.metadata
-        merged = {entry["name"]: entry for entry in data["artifacts"]["figs"]}
-        probe = {
-            **merged,
-            **{
-                name: {"name": name, "sha256": "0" * 64, "size": 0}
-                for name in planned_names
-            },
-        }
-        validate_metadata(
-            {
-                **data,
-                "artifacts": {
-                    **data["artifacts"],
-                    "figs": sorted(probe.values(), key=lambda e: e["name"]),
-                },
-            },
-            expected_run_id=self.directory.name,
-            unfinished=False,
-        )
-        saved = copy(source, destination)
-        merged.update(
-            {entry["name"]: entry for entry in collect_artifacts(saved, fig_target)}
-        )
-        data["artifacts"]["figs"] = sorted(merged.values(), key=lambda e: e["name"])
-        write_yaml(self.directory / "run.yaml", data)
-        return destination
+        if source.is_dir() and destination.resolve().is_relative_to(source):
+            raise ValueError(f"Cannot copy directory into itself: {source}")
+        if source.is_dir() and (destination.is_file() or destination.is_symlink()):
+            raise ValueError(f"Cannot replace existing file with directory: {target}")
+        if not source.is_dir() and destination.is_dir():
+            raise ValueError(f"Cannot replace existing directory with file: {target}")
+        return copy(source, destination)
 
     def remove(self) -> None:
         shutil.rmtree(self.directory)
@@ -394,41 +384,65 @@ class RunRecord:
                 )
         return artifacts
 
+    def _verify_artifacts(self, artifacts: Mapping[Path, ArtifactEntry]) -> None:
+        actual: set[Path] = set()
+        for role in ARTIFACT_ROLES:
+            role_dir = self.directory / role
+            if role_dir.is_symlink() or (role_dir.exists() and not role_dir.is_dir()):
+                raise ValueError(f"Local artifact roles must be directories: {role}")
+            if not role_dir.is_dir():
+                continue
+            for path in role_dir.rglob("*"):
+                if path.is_symlink():
+                    raise ValueError(
+                        f"Symlink is not allowed in local artifacts: "
+                        f"{path.relative_to(self.directory)}"
+                    )
+                if path.is_file():
+                    actual.add(path.relative_to(self.directory))
+        expected = set(artifacts)
+        if actual != expected:
+            missing = sorted(p.as_posix() for p in expected - actual)
+            unlisted = sorted(p.as_posix() for p in actual - expected)
+            details = [
+                f"{label}={paths}"
+                for label, paths in (("missing", missing), ("unlisted", unlisted))
+                if paths
+            ]
+            raise ValueError(
+                f"Local artifacts are missing or unlisted ({', '.join(details)})"
+            )
+        for name, entry in artifacts.items():
+            if identity(self.directory / name) != (entry.sha256, entry.size):
+                raise ValueError(f"Artifact content mismatch: {name}")
+
+    def _verify_source(self) -> None:
+        src_dir = self.directory / "src"
+        if src_dir.is_symlink() or not src_dir.is_dir():
+            raise ValueError(f"Expected one entry script in {src_dir}")
+        scripts = [
+            p
+            for p in src_dir.iterdir()
+            if not p.is_symlink() and p.is_file() and p.suffix == ".py"
+        ]
+        if len(scripts) != 1:
+            raise ValueError(f"Expected one entry script in {src_dir}")
+        patch = src_dir / "diff.patch"
+        if patch.is_symlink() or (patch.exists() and not patch.is_file()):
+            raise ValueError(f"Invalid diff.patch: {patch}")
+
     def verify(self, *, check_path: bool = True) -> None:
         """Verify metadata, execution log, metrics schema, src, and artifact hashes."""
         data = self.metadata
         artifacts = self.verify_metadata(data, check_path=check_path)
-        if any(
-            (self.directory / role).exists() and not (self.directory / role).is_dir()
-            for role in ARTIFACT_ROLES
-        ):
-            raise ValueError("Local artifact roles must be directories")
-        actual = {
-            path.relative_to(self.directory)
-            for role in ARTIFACT_ROLES
-            for path in (self.directory / role).rglob("*")
-            if path.is_file()
-        }
-        if actual != set(artifacts):
-            raise ValueError("Local artifacts are missing or unlisted")
-        for name, entry in artifacts.items():
-            physical = self.directory / name
-            if not physical.is_file() or identity(physical) != (
-                entry.sha256,
-                entry.size,
-            ):
-                raise ValueError(f"Artifact content mismatch: {name}")
-        if not (self.directory / "run.log").is_file():
+        self._verify_artifacts(artifacts)
+        run_log = self.directory / "run.log"
+        if run_log.is_symlink() or not run_log.is_file():
             raise ValueError(f"Missing run.log: {self.directory}")
         metrics = self.directory / "metrics.parquet"
+        if metrics.is_symlink() or (metrics.exists() and not metrics.is_file()):
+            raise ValueError(f"Unexpected metric file: {metrics}")
         if metrics.exists() and dict(pl.read_parquet_schema(metrics)) != METRIC_SCHEMA:
             raise ValueError(f"Unexpected metric schema: {metrics}")
-        if data["commit"] is not None:
-            src_dir = self.directory / "src"
-            scripts = (
-                [p for p in src_dir.iterdir() if p.is_file() and p.suffix == ".py"]
-                if src_dir.is_dir()
-                else []
-            )
-            if len(scripts) != 1:
-                raise ValueError(f"Expected one entry script in {src_dir}")
+        if data["head-commit"] is not None:
+            self._verify_source()

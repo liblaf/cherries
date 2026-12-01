@@ -4,7 +4,6 @@
 from ._runtime import (
     BaseConfig,
     end,
-    fig,
     get_step,
     input,  # noqa: A004
     log_metric,
@@ -23,7 +22,6 @@ __all__ = [
     "__version__",
     "__version_tuple__",
     "end",
-    "fig",
     "get_step",
     "input",
     "log_metric",

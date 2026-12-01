@@ -49,12 +49,27 @@ class Snapshot:
     project_id: str
     run_id: str
 
+    @property
+    def order(self) -> tuple[datetime, str]:
+        return (self.time, self.snapshot_id)
+
+
+def _check_result(
+    result: subprocess.CompletedProcess[bytes], command: str
+) -> subprocess.CompletedProcess[bytes]:
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).decode(errors="replace").strip()
+        raise RuntimeError(f"restic {command} failed: {detail}")
+    return result
+
 
 class ResticStore:
     """Restic repository storing each archived run as one tagged snapshot."""
 
     def __init__(self, repository: str | Path, project_id: str | None = None) -> None:
         raw = str(repository)
+        if not raw.strip():
+            raise ValueError("Restic repository must not be empty")
         is_local = ":" not in raw or raw.startswith(("/", "./", "../"))
         self.repository = str(Path(raw).resolve()) if is_local else raw
         self.project_id = (
@@ -73,10 +88,7 @@ class ResticStore:
         result = subprocess.run(
             self._command(*args), cwd=cwd, capture_output=True, check=False
         )
-        if check and result.returncode != 0:
-            detail = (result.stderr or result.stdout).decode(errors="replace").strip()
-            raise RuntimeError(f"restic {args[0]} failed: {detail}")
-        return result
+        return _check_result(result, args[0]) if check else result
 
     def _raw_snapshots(
         self, *, project_id: str | None = None, run_id: str | None = None
@@ -100,9 +112,13 @@ class ResticStore:
         newest: dict[tuple[str, str], Snapshot] = {}
         for snap in self._raw_snapshots(run_id=run_id):
             key = (snap.project_id, snap.run_id)
-            if key not in newest or snap.time > newest[key].time:
+            if key not in newest or snap.order > newest[key].order:
                 newest[key] = snap
-        return sorted(newest.values(), key=lambda s: (s.run_id, s.time), reverse=True)
+        return sorted(
+            newest.values(),
+            key=lambda s: (s.run_id, s.order),
+            reverse=True,
+        )
 
     def _resolve(self, run_id: str) -> Snapshot:
         matches = self.latest_snapshots(run_id=run_id)
@@ -152,9 +168,8 @@ class ResticStore:
         if result.returncode == _REPO_MISSING_EXIT:
             self._run("init")
             result = self._run(*args, cwd=run_dir)
-        elif result.returncode != 0:
-            detail = (result.stderr or result.stdout).decode(errors="replace").strip()
-            raise RuntimeError(f"restic backup failed: {detail}")
+        else:
+            _check_result(result, "backup")
         for line in reversed(result.stdout.decode("utf-8").splitlines()):
             if line.strip():
                 event = json.loads(line)
@@ -163,18 +178,22 @@ class ResticStore:
         matches = self._raw_snapshots(project_id=project_id, run_id=run_id)
         if not matches:
             raise RuntimeError(f"Restic did not return a snapshot ID for run: {run_id}")
-        return max(matches, key=lambda s: s.time).snapshot_id
+        return max(matches, key=lambda s: s.order).snapshot_id
 
     def pull(self, run_id: str, local: LocalStore, *, overwrite: bool = False) -> Path:
         """Restore a remote run snapshot into the local repository's daily layout."""
         snap = self._resolve(run_id)
         data = self._read_yaml(snap.snapshot_id)
         validate_metadata(data, expected_run_id=snap.run_id, unfinished=False)
+        if data["project-id"] != snap.project_id:
+            raise ValueError(
+                f"Snapshot project-id {data['project-id']!r} does not match tag {snap.project_id!r}"
+            )
         existing = local.find(snap.run_id)
         destination = local.runs_dir / run_relative_path(
             snap.run_id, data["start-time"]
         )
-        conflict = existing or (destination if destination.exists() else None)
+        conflict = existing or (destination if os.path.lexists(destination) else None)
         if conflict is not None and not overwrite:
             raise FileExistsError(conflict)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -185,15 +204,19 @@ class ResticStore:
                 staged = Path(temp_dir) / snap.run_id
                 self._run("restore", snap.snapshot_id, "--target", str(staged))
                 RunRecord(staged, local).verify(check_path=False)
+                backup: Path | None = None
+                if os.path.lexists(destination):
+                    backup = Path(temp_dir) / ".replaced"
+                    destination.rename(backup)
+                try:
+                    staged.rename(destination)
+                except BaseException:
+                    if backup is not None and not os.path.lexists(destination):
+                        backup.rename(destination)
+                    raise
                 if existing is not None and existing != destination:
                     shutil.rmtree(existing)
                     prune_empty(existing.parent, local.root)
-                if destination.exists():
-                    if destination.is_dir():
-                        shutil.rmtree(destination)
-                    else:
-                        destination.unlink()
-                staged.rename(destination)
         except BaseException:
             prune_empty(destination.parent, local.root)
             raise
@@ -208,9 +231,11 @@ class ResticStore:
         limit: int = 20,
         unfinished: bool = False,
     ) -> list[dict[str, Any]]:
+        if unfinished:
+            raise ValueError("--unfinished is only available for local runs")
         if limit < 0:
             raise ValueError("limit must be non-negative")
-        if unfinished or limit == 0:
+        if limit == 0:
             return []
         matches: list[dict[str, Any]] = []
         for snap in self.latest_snapshots():
@@ -233,7 +258,7 @@ class ResticStore:
             ):
                 raise ValueError(f"Ambiguous run ID: {snap.run_id}")
             all_snaps.setdefault(snap.run_id, []).append(snap)
-            if snap.run_id not in latest or snap.time > latest[snap.run_id].time:
+            if snap.run_id not in latest or snap.order > latest[snap.run_id].order:
                 latest[snap.run_id] = snap
         metadata = {
             rid: self._read_yaml(snap.snapshot_id) for rid, snap in latest.items()
@@ -252,9 +277,11 @@ class ResticStore:
         runs: Sequence[str] = (),
         *,
         tags: Sequence[str] = (),
-        unfinished: bool = False,  # noqa: ARG002 - common store interface
+        unfinished: bool = False,
         dry_run: bool = False,
     ) -> dict[str, list[str]]:
+        if unfinished:
+            raise ValueError("--unfinished is only available for local runs")
         metadata, all_snaps = self._all_metadata()
         keep, drop = plan_prune(metadata, list(runs), tags)
         drop_snaps = [s.snapshot_id for rid in drop for s in all_snaps[rid]]

@@ -13,11 +13,15 @@ from typing import Any
 import yaml
 
 from . import _restic, _storage
+from ._version import __version__
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the record-management command line."""
     parser = argparse.ArgumentParser(prog="cherries")
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--project-id")
     parser.add_argument("--remote")
@@ -50,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     edit.add_argument("--metadata", action="append", default=[])
     edit.add_argument("--unset-metadata", action="append", default=[])
 
-    add = sub.add_parser("add", help="Save a figure, asset, or report locally")
+    add = sub.add_parser("add", help="Save an asset or report locally")
     add.add_argument("run")
     add.add_argument("source", type=Path)
     add.add_argument("--as", dest="target", required=True)
@@ -80,7 +84,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _pairs(values: Sequence[str]) -> list[tuple[str, Any]]:
-    return [(k, json.loads(v)) for k, v in (item.split("=", 1) for item in values)]
+    pairs: list[tuple[str, Any]] = []
+    for item in values:
+        if "=" not in item:
+            message = f"Expected KEY=JSON, got {item!r}"
+            raise ValueError(message)
+        key, raw = item.split("=", 1)
+        if not key:
+            message = f"Expected non-empty key in KEY=JSON, got {item!r}"
+            raise ValueError(message)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as error:
+            message = f"Invalid JSON for {key!r}: {error.msg}"
+            raise ValueError(message) from error
+        pairs.append((key, value))
+    return pairs
+
+
+def _tsv_cell(value: str) -> str:
+    return value.replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
 def _local(args: argparse.Namespace) -> _storage.LocalStore:
@@ -110,7 +133,11 @@ def _print_runs(records: Sequence[dict[str, Any]], *, as_json: bool) -> None:
         _print_json(list(records))
         return
     for data in records:
-        print(f"{data['run-id']}\t{data['run-name']}\t{data.get('description', '')}")
+        print(
+            f"{_tsv_cell(data['run-id'])}\t"
+            f"{_tsv_cell(data['run-name'])}\t"
+            f"{_tsv_cell(data.get('description', ''))}"
+        )
 
 
 def _run_local_only(args: argparse.Namespace) -> None:

@@ -1,7 +1,7 @@
 # Cherries
 
 Run experiments directly with `cherries.run(main)` and keep records as ordinary
-local files, with `HEAD` + `src/diff.patch` source capture, SHA-256 artifact
+local files, with `base-commit` + `src/diff.patch` source capture, SHA-256 artifact
 lineage pruning, and [Restic](https://restic.net/) remote archives.
 
 - [Storage and workflow](design/cherries/storage.md)

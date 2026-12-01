@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from liblaf import cherries
 from liblaf.cherries import _cli, _restic, _storage
 
 
@@ -24,9 +25,10 @@ def _record(number: int, **changes: object) -> SimpleNamespace:
         "end-time": "2026-11-15 08:03:12+08:00",
         "tags": ["checked", "mesh"],
         "params": {"mesh": {"count": 42}, "optional": None},
-        "commit": "a" * 40,
+        "base-commit": "a" * 40,
+        "head-commit": "a" * 40,
         "metadata": {},
-        "artifacts": {"inputs": [], "outputs": [], "figs": []},
+        "artifacts": {"inputs": [], "outputs": []},
         **changes,
     }
     return SimpleNamespace(id=metadata["run-id"], metadata=metadata)
@@ -185,10 +187,10 @@ def test_edit_and_add_are_local_only(
     assert "immutable" in capsys.readouterr().err
 
     source = tmp_path / "plot.png"
-    record.add.return_value = tmp_path / "run/figs/plot.png"
-    assert _cli.main(["add", "run-id", str(source), "--as", "figs/plot.png"]) == 0
-    record.add.assert_called_once_with(source.resolve(), "figs/plot.png")
-    assert capsys.readouterr().out.strip() == str(tmp_path / "run/figs/plot.png")
+    record.add.return_value = tmp_path / "run/assets/plot.png"
+    assert _cli.main(["add", "run-id", str(source), "--as", "assets/plot.png"]) == 0
+    record.add.assert_called_once_with(source.resolve(), "assets/plot.png")
+    assert capsys.readouterr().out.strip() == str(tmp_path / "run/assets/plot.png")
     assert (
         _cli.main(
             [
@@ -198,7 +200,7 @@ def test_edit_and_add_are_local_only(
                 "run-id",
                 str(source),
                 "--as",
-                "figs/plot.png",
+                "assets/plot.png",
             ]
         )
         != 0
@@ -245,6 +247,27 @@ def test_operational_failure_is_nonzero_and_only_on_stderr(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "run is missing" in captured.err
+
+
+def test_version_bad_pairs_and_tsv_sanitization(
+    stores: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _cli.main(["--version"])
+    assert exc.value.code == 0
+    assert cherries.__version__ in capsys.readouterr().out
+
+    for bad in ("no-equals", "=1", "k=invalid"):
+        assert _cli.main(["list", "--param", bad]) != 0
+        assert capsys.readouterr().err
+
+    record = _record(
+        1,
+        **{"run-name": "a\tb", "description": "line 1\nline 2"},
+    )
+    stores.local.list_metadata.return_value = [record.metadata]
+    assert _cli.main(["list"]) == 0
+    assert capsys.readouterr().out == f"{record.id}\ta b\tline 1 line 2\n"
 
 
 @pytest.mark.skipif(shutil.which("restic") is None, reason="restic is unavailable")

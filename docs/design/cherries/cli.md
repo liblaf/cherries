@@ -5,7 +5,7 @@ Command-line interface matching the [storage design](storage.md).
 ## Synopsis
 
 ```text
-cherries [--repo REPO] [--project-id ID] [--remote RESTIC_REPO] COMMAND ...
+cherries [--version] [--repo REPO] [--project-id ID] [--remote RESTIC_REPO] COMMAND ...
 ```
 
 Global options come before `COMMAND`. Without `--remote`, commands operate on
@@ -23,9 +23,9 @@ cherries path RUN
 ```
 
 - `list`: lists completed runs newest-first by UUIDv7 (local or `--remote`).
-  `--unfinished` lists local `.tmp` records. Filters combine with logical AND;
-  `--search` matches substrings of `run-name` and `description`; `--param`
-  checks top-level JSON equality.
+  `--unfinished` lists local `.tmp` records (rejected with `--remote`). Filters
+  combine with logical AND; `--search` matches substrings of `run-name` and
+  `description`; `--param` checks top-level JSON equality.
 - `show`: prints `run.yaml` (or JSON with `--json`; local or `--remote`).
 - `path`: local only; prints the absolute run directory path for direct shell
   access:
@@ -47,14 +47,12 @@ cherries add RUN SOURCE --as TARGET
 Restic snapshots are immutable, so `edit` and `add` operate only on completed
 local runs; re-push after editing.
 
-`add` copies a file or directory into `figs/`, `assets/`, `reports/`,
-`README.md`, or `README.html`. Adding under `figs/` validates and updates
-`run.yaml.artifacts.figs`.
+`add` copies a file or directory into `assets/`, `reports/`, `README.md`, or
+`README.html`.
 
 ```bash
 cherries edit "$RUN" --description "Result verified" --add-tag selected
-cherries add "$RUN" figs/loss.png --as figs/loss.png
-cherries add "$RUN" figs/loss.png --as assets/loss.png
+cherries add "$RUN" assets/loss.png --as assets/loss.png
 cherries add "$RUN" analysis.md --as README.md
 ```
 
@@ -71,8 +69,9 @@ and/or `--tag` filters:
 - `lineage`: prints the transitive upstream runs required by the seeds.
 - `prune`: keeps the lineage closure and removes all other completed runs
   (refusing if zero runs match the seed selection; plus `.tmp` runs locally
-  with `--unfinished`; on `--remote`, runs a single `restic forget --prune`).
-  Pass `--dry-run` to preview `keep` and `remove`.
+  with `--unfinished`, which is rejected with `--remote`; on `--remote`, runs a
+  single `restic forget --prune`). Pass `--dry-run` to preview `keep` and
+  `remove`.
 
 ## Restic Archive, Restore, and GC
 
