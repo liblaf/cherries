@@ -7,7 +7,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Conventional Changelog](https://github.com/conventional-changelog/conventional-changelog-config-spec/blob/master/versions/2.2.0/README.md),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v7.0.0](https://github.com/liblaf/cherries/releases/tag/v7.0.0) - 2026-11-23
+## [v8.0.0](https://github.com/liblaf/cherries/releases/tag/v8.0.0) - 2026-12-01
+
+### 💥 BREAKING CHANGES
+
+- run.yaml replaces commit with base-commit and head-commit and removes artifacts.figs. Remove cherries.fig() calls in favor of cherries.output() for tracked script outputs or assets/ for report figures, and update .gitignore from exp/**/figs/ to exp/**/assets/. - [cc60fdd](https://github.com/liblaf/cherries/commit/cc60fdd4935cf2739cde926523ddb5a0df318d5d) by [@liblaf](https://github.com/liblaf)
+
+### ✨ Features
+
+- **\[breaking\]** record base-commit/head-commit and unify figs into assets - [cc60fdd](https://github.com/liblaf/cherries/commit/cc60fdd4935cf2739cde926523ddb5a0df318d5d) by [@liblaf](https://github.com/liblaf)
+
+### ❤️ Contributors
+
+- [@liblaf](https://github.com/liblaf)
+- [@renovate[bot]](https://github.com/apps/renovate)
+
+## [v7.0.0](https://github.com/liblaf/cherries/releases/tag/v7.0.0) - 2026-11-29
 
 ### 💥 BREAKING CHANGES
 
@@ -19,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ❤️ Contributors
 
+- [@liblaf-release-please[bot]](https://github.com/apps/liblaf-release-please)
 - [@renovate[bot]](https://github.com/apps/renovate)
 - [@liblaf](https://github.com/liblaf)
 
