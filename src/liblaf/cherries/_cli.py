@@ -5,43 +5,79 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import sys
+import tomllib
 from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from . import _restic, _storage
+from . import _git, _restic, _storage
+from ._io import dump_yaml
 from ._version import __version__
 
+_DEFAULT_REMOTE = object()
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the record-management command line."""
-    parser = argparse.ArgumentParser(prog="cherries")
+
+def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
+    parser = argparse.ArgumentParser(
+        prog="cherries", description=__doc__, allow_abbrev=False
+    )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
-    parser.add_argument("--repo", type=Path)
-    parser.add_argument("--project-id")
-    parser.add_argument("--remote")
+    parser.add_argument("--repo", type=Path, help="Use the Git checkout at REPO")
+    parser.add_argument(
+        "--project", help="Limit local and remote operations to PROJECT"
+    )
+    parser.add_argument(
+        "--remote",
+        nargs="?",
+        const=_DEFAULT_REMOTE,
+        default=None,
+        metavar="RESTIC_REPO",
+        help="Use Restic, with the configured repository if no path is given",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    listing = sub.add_parser("list", help="List experiment records")
-    listing.add_argument("--tag", action="append", default=[])
-    listing.add_argument("--param", action="append", default=[])
-    listing.add_argument("--search")
-    listing.add_argument("--limit", type=int, default=20)
-    listing.add_argument("--unfinished", action="store_true")
+    listing = sub.add_parser(
+        "list",
+        help="List experiment records",
+        description="Show successful runs by default, newest first.",
+    )
+    listing.add_argument(
+        "--tag", action="append", default=[], help="Require every specified tag"
+    )
+    listing.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="KEY=JSON",
+        help="Match a top-level parameter by value",
+    )
+    listing.add_argument("--search", help="Search names and descriptions")
+    listing.add_argument(
+        "--limit", type=int, default=20, help="Maximum results (default 20)"
+    )
+    listing.add_argument(
+        "--unfinished",
+        action="store_true",
+        help="Show only active and failed local runs (.tmp)",
+    )
     listing.add_argument("--json", action="store_true")
 
     show = sub.add_parser("show", help="Show run.yaml")
     show.add_argument("run")
     show.add_argument("--json", action="store_true")
 
-    sub.add_parser("path", help="Print the local run directory path").add_argument(
-        "run"
-    )
+    for cmd, help_text in (
+        ("path", "Print the local run directory path"),
+        ("remove", "Remove the selected run copy"),
+        ("verify", "Verify a local run record"),
+    ):
+        sub.add_parser(cmd, help=help_text).add_argument("run")
 
     edit = sub.add_parser("edit", help="Edit local run annotations")
     edit.add_argument("run")
@@ -51,36 +87,179 @@ def build_parser() -> argparse.ArgumentParser:
     desc.add_argument("--clear-description", action="store_true")
     edit.add_argument("--add-tag", action="append", default=[])
     edit.add_argument("--remove-tag", action="append", default=[])
-    edit.add_argument("--metadata", action="append", default=[])
-    edit.add_argument("--unset-metadata", action="append", default=[])
+    edit.add_argument("--extra", action="append", default=[], metavar="KEY=JSON")
+    edit.add_argument("--unset-extra", action="append", default=[])
 
     add = sub.add_parser("add", help="Save an asset or report locally")
     add.add_argument("run")
     add.add_argument("source", type=Path)
-    add.add_argument("--as", dest="target", required=True)
+    add.add_argument(
+        "--as",
+        dest="target",
+        required=True,
+        help="Path under assets/ or reports/, or README.md or README.html",
+    )
 
     for cmd, help_text in (
-        ("lineage", "Show runs in the artifact lineage of selected runs"),
-        ("prune", "Keep the artifact lineage of selected runs and remove others"),
+        ("lineage", "Show selected runs and all their upstream dependencies"),
+        ("prune", "Keep selected runs and their dependencies and delete the rest"),
+        ("push", "Verify and archive completed local runs to Restic"),
+        ("pull", "Restore verified Restic snapshots to the local store"),
     ):
-        node = sub.add_parser(cmd, help=help_text)
-        node.add_argument("runs", nargs="*")
-        node.add_argument("--tag", action="append", default=[])
-        node.add_argument("--json", action="store_true")
+        node = sub.add_parser(cmd, help=help_text, description=help_text)
+        node.add_argument(
+            "runs",
+            nargs="*",
+            metavar="RUN",
+            help="Run IDs"
+            if cmd == "pull"
+            else "Run IDs (local runs also accept paths)",
+        )
+        node.add_argument(
+            "--tag",
+            action="append",
+            default=[],
+            help="Also select runs matching all given tags",
+        )
+        if cmd in {"lineage", "prune"}:
+            node.add_argument("--json", action="store_true")
+        else:
+            node.add_argument(
+                "--lineage", action="store_true", help="Include upstream dependencies"
+            )
         if cmd == "prune":
-            node.add_argument("--unfinished", action="store_true")
-            node.add_argument("--dry-run", action="store_true")
+            node.add_argument(
+                "--unfinished",
+                action="store_true",
+                help="Also remove inactive local .tmp records",
+            )
+            node.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Preview which runs to keep and remove",
+            )
+        elif cmd == "push":
+            node.add_argument(
+                "--all",
+                dest="all_runs",
+                action="store_true",
+                help="Archive all completed runs in scope",
+            )
+        elif cmd == "pull":
+            node.add_argument(
+                "--overwrite",
+                action="store_true",
+                help="Replace existing copies after verifying restored files",
+            )
 
-    sub.add_parser("push", help="Archive a local run to Restic").add_argument("run")
-    pull = sub.add_parser("pull", help="Restore a remote run locally")
-    pull.add_argument("run")
-    pull.add_argument("--overwrite", action="store_true")
+    gc = sub.add_parser("gc", help="Keep the latest snapshot per run and reclaim space")
+    gc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview cleanup without modifying Restic",
+    )
+    return parser, frozenset(sub.choices)
 
-    sub.add_parser("remove", help="Remove the selected run copy").add_argument("run")
-    sub.add_parser("verify", help="Verify a local run record").add_argument("run")
-    gc = sub.add_parser("gc", help="Deduplicate snapshots and prune the Restic repo")
-    gc.add_argument("--dry-run", action="store_true")
-    return parser
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the record-management command line."""
+    return _build_parser()[0]
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser, commands = _build_parser()
+    args = list(sys.argv[1:] if argv is None else argv)
+    # A bare --remote before a command would consume its name as a repository.
+    # End the global options there and leave the subcommand arguments intact.
+    for index, (arg, following) in enumerate(pairwise(args)):
+        if arg == "--":
+            break
+        if arg == "--remote" and following in commands:
+            args.insert(index + 1, "--")
+            break
+    return parser.parse_args(args)
+
+
+def _config_string(data: dict[str, object], key: str, path: Path) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        message = f"Invalid '{key}' value in {path}: expected non-empty string"
+        raise ValueError(message)
+    return value.strip()
+
+
+def _read_config(path: Path, *, user: bool = False) -> tuple[str, Path | None] | None:
+    try:
+        with path.open("rb") as stream:
+            data = tomllib.load(stream)
+    except FileNotFoundError:
+        return None
+
+    if not data:
+        return None
+    restic = data.get("restic")
+    if len(data) != 1 or not isinstance(restic, dict):
+        message = f"Expected only a [restic] table in {path}"
+        raise ValueError(message)
+    allowed = {"remote", "password-file"} if user else {"remote"}
+    unknown = sorted(key for key in restic if key not in allowed)
+    if unknown:
+        message = f"Unknown config keys in {path}: {', '.join(unknown)}"
+        raise ValueError(message)
+
+    remote = _config_string(restic, "remote", path)
+    if _restic.is_local_repository(remote):
+        remote = str((path.parent / Path(remote).expanduser()).resolve())
+    password_file = None
+    if "password-file" in restic:
+        raw = _config_string(restic, "password-file", path)
+        password_file = (path.parent / Path(raw).expanduser()).resolve()
+    return remote, password_file
+
+
+def _resolve_remote(args: argparse.Namespace) -> tuple[str, Path | None]:
+    """Select the repository and its password file from the same source."""
+    if isinstance(args.remote, str):
+        return args.remote, None
+    if "CHERRIES_REMOTE" in os.environ:
+        env_remote = os.environ["CHERRIES_REMOTE"].strip()
+        if not env_remote:
+            message = "CHERRIES_REMOTE must not be empty"
+            raise ValueError(message)
+        return env_remote, None
+
+    work_root: Path | None = None
+    if args.repo is not None:
+        work_root = _git.root(args.repo)
+    else:
+        try:
+            work_root = _git.root(Path.cwd())
+        except RuntimeError:
+            work_root = None
+    if work_root is not None:
+        for root in dict.fromkeys((work_root, _git.main_root(work_root))):
+            if (config := _read_config(root / "cherries.toml")) is not None:
+                return config
+
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    config_base = Path(xdg_config) if xdg_config else Path.home() / ".config"
+    config = _read_config(config_base / "cherries" / "config.toml", user=True)
+    if config is not None:
+        return config
+    message = (
+        f"No remote configured for {args.command}; "
+        "pass --remote, set CHERRIES_REMOTE, or configure [restic].remote in "
+        "cherries.toml / config.toml"
+    )
+    raise ValueError(message)
+
+
+def _json_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        message = f"Expected a finite JSON number, got {raw!r}"
+        raise ValueError(message)
+    return value
 
 
 def _pairs(values: Sequence[str]) -> list[tuple[str, Any]]:
@@ -94,7 +273,9 @@ def _pairs(values: Sequence[str]) -> list[tuple[str, Any]]:
             message = f"Expected non-empty key in KEY=JSON, got {item!r}"
             raise ValueError(message)
         try:
-            value = json.loads(raw)
+            value = json.loads(
+                raw, parse_float=_json_number, parse_constant=_json_number
+            )
         except json.JSONDecodeError as error:
             message = f"Invalid JSON for {key!r}: {error.msg}"
             raise ValueError(message) from error
@@ -107,35 +288,32 @@ def _tsv_cell(value: str) -> str:
 
 
 def _local(args: argparse.Namespace) -> _storage.LocalStore:
-    return _storage.LocalStore(args.repo or Path.cwd(), args.project_id)
+    return _storage.LocalStore(args.repo or Path.cwd(), args.project)
 
 
 def _remote(args: argparse.Namespace) -> _restic.ResticStore:
-    if args.remote is None:
-        message = f"--remote is required for {args.command}"
-        raise ValueError(message)
-    project_id = args.project_id
-    if project_id is None and args.command != "gc":
-        project_id = _local(args).project_id
-    return _restic.ResticStore(args.remote, project_id)
-
-
-def _store(args: argparse.Namespace) -> _storage.LocalStore | _restic.ResticStore:
-    return _remote(args) if args.remote is not None else _local(args)
+    repository, password_file = _resolve_remote(args)
+    project = args.project
+    if project is None and args.command != "gc":
+        project = _git.project(args.repo or Path.cwd())
+    return _restic.ResticStore(repository, project, password_file=password_file)
 
 
 def _print_json(value: Any) -> None:
-    print(json.dumps(value, ensure_ascii=False, indent=2))
+    print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
 
 
-def _print_runs(records: Sequence[dict[str, Any]], *, as_json: bool) -> None:
+def _print_runs(
+    records: Sequence[dict[str, Any]], *, as_json: bool, unfinished: bool = False
+) -> None:
     if as_json:
         _print_json(list(records))
         return
+    suffix = ".tmp" if unfinished else ""
     for data in records:
         print(
-            f"{_tsv_cell(data['run-id'])}\t"
-            f"{_tsv_cell(data['run-name'])}\t"
+            f"{_tsv_cell(data['id'])}{suffix}\t"
+            f"{_tsv_cell(data['name'])}\t"
             f"{_tsv_cell(data.get('description', ''))}"
         )
 
@@ -162,20 +340,20 @@ def _run_local_only(args: argparse.Namespace) -> None:
                 clear_description=args.clear_description,
                 add_tags=args.add_tag,
                 remove_tags=args.remove_tag,
-                metadata=dict(_pairs(args.metadata)),
-                unset_metadata=args.unset_metadata,
+                extras=dict(_pairs(args.extra)),
+                unset_extras=args.unset_extra,
             ).resolve()
         )
     elif args.command == "add":
         print(record.add(args.source.resolve(), args.target).resolve())
 
 
-def _print_yaml(value: Any) -> None:
-    print(yaml.safe_dump(value, allow_unicode=True, sort_keys=False, indent=2), end="")
+def _print_yaml(value: dict[str, Any]) -> None:
+    print(dump_yaml(value), end="")
 
 
 def _run_store_command(args: argparse.Namespace) -> None:
-    store = _store(args)
+    store = _remote(args) if args.remote is not None else _local(args)
     if args.command == "list":
         _print_runs(
             store.list_metadata(
@@ -186,6 +364,7 @@ def _run_store_command(args: argparse.Namespace) -> None:
                 unfinished=args.unfinished,
             ),
             as_json=args.json,
+            unfinished=args.unfinished,
         )
     elif args.command == "show":
         data = store.show(args.run)
@@ -204,26 +383,45 @@ def _run_store_command(args: argparse.Namespace) -> None:
         store.remove(args.run)
 
 
+def _transfer(args: argparse.Namespace) -> None:
+    remote = _remote(args)
+    local = _storage.LocalStore(args.repo or Path.cwd(), remote.project)
+    if args.command == "push":
+        records = local.select_runs(
+            args.runs,
+            tags=args.tag,
+            lineage=args.lineage,
+            all_runs=args.all_runs,
+        )
+        batch = len(args.runs) > 1 or bool(args.tag) or args.lineage or args.all_runs
+        for record in records:
+            snapshot_id = remote.push(record)
+            print(f"{record.id}\t{snapshot_id}" if batch else snapshot_id)
+    else:
+        for restored in remote.pull_runs(
+            args.runs,
+            tags=args.tag,
+            lineage=args.lineage,
+            local=local,
+            overwrite=args.overwrite,
+        ):
+            print(restored.resolve())
+
+
 def _execute(args: argparse.Namespace) -> None:
     if args.command in {"path", "verify", "edit", "add"}:
         _run_local_only(args)
     elif args.command in {"list", "show", "lineage", "prune", "remove"}:
         _run_store_command(args)
-    elif args.command == "push":
-        print(_remote(args).push(_local(args).get(args.run)))
-    elif args.command == "pull":
-        print(
-            _remote(args)
-            .pull(args.run, _local(args), overwrite=args.overwrite)
-            .resolve()
-        )
+    elif args.command in {"push", "pull"}:
+        _transfer(args)
     elif args.command == "gc" and (output := _remote(args).gc(dry_run=args.dry_run)):
         print(output, end="")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute a command, reporting operational failures on stderr."""
-    args = build_parser().parse_args(argv)
+    args = _parse_args(argv)
     try:
         _execute(args)
     except Exception as error:  # noqa: BLE001

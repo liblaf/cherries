@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -17,56 +16,11 @@ from liblaf.cherries._io import read_yaml, write_yaml
 from liblaf.cherries._restic import ResticStore
 from liblaf.cherries._storage import LocalStore
 
+from .conftest import make_run
+
 needs_restic = pytest.mark.skipif(
     shutil.which("restic") is None, reason="restic is unavailable"
 )
-
-
-def _make_chain_run(
-    store: LocalStore,
-    run_id: str,
-    *,
-    tags: list[str] | None = None,
-    inputs: dict[str, bytes] | None = None,
-    outputs: dict[str, bytes] | None = None,
-) -> Path:
-    directory = store.runs_dir / "2026/11/15" / run_id
-    (directory / "src").mkdir(parents=True)
-    (directory / "src/10-run.py").write_text("pass\n")
-    (directory / "run.log").write_text("ok\n")
-    artifacts: dict[str, list[dict[str, Any]]] = {
-        "inputs": [],
-        "outputs": [],
-    }
-    for role, files in (("inputs", inputs or {}), ("outputs", outputs or {})):
-        for name, payload in sorted(files.items()):
-            target = directory / role / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(payload)
-            artifacts[role].append(
-                {
-                    "name": name,
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "size": len(payload),
-                }
-            )
-    write_yaml(
-        directory / "run.yaml",
-        {
-            "project-id": store.project_id,
-            "run-id": run_id,
-            "run-name": run_id,
-            "start-time": "2026-11-15 08:00:00+08:00",
-            "end-time": "2026-11-15 08:01:00+08:00",
-            "tags": list(tags or []),
-            "params": {},
-            "base-commit": "a" * 40,
-            "head-commit": "a" * 40,
-            "metadata": {},
-            "artifacts": artifacts,
-        },
-    )
-    return directory
 
 
 @needs_restic
@@ -75,14 +29,14 @@ def test_restic_push_show_repush_and_gc(
 ) -> None:
     local = LocalStore(repo)
     run = local.get(saved.name)
-    remote = ResticStore(tmp_path / "restic-archive", repo.name)
+    remote = ResticStore(tmp_path / "restic-archive", local.project)
 
     first_snap = remote.push(run)
     assert first_snap
     snapshots = remote.latest_snapshots()
     assert len(snapshots) == 1
     assert snapshots[0].run_id == saved.name
-    assert snapshots[0].project_id == repo.name
+    assert snapshots[0].project == local.project
 
     # Unchanged re-push skips creating a duplicate snapshot.
     assert remote.push(run) == first_snap
@@ -97,7 +51,7 @@ def test_restic_push_show_repush_and_gc(
     assert len(remote._raw_snapshots(run_id=saved.name)) == 2  # noqa: SLF001
 
     assert remote.show(saved.name)["description"] == "updated report"
-    assert [m["run-id"] for m in remote.list_metadata(tags=["checked"])] == [saved.name]
+    assert [m["id"] for m in remote.list_metadata(tags=["checked"])] == [saved.name]
 
     # Dry-run GC keeps both snapshots; real GC collapses to the latest snapshot.
     remote.gc(dry_run=True)
@@ -148,19 +102,19 @@ def test_restic_lineage_prune_and_remove(repo: Path, tmp_path: Path) -> None:
     r1 = "00000000-0000-7000-8000-000000000001"
     r2 = "00000000-0000-7000-8000-000000000002"
     r3 = "00000000-0000-7000-8000-000000000003"
-    _make_chain_run(local, r1, outputs={"mesh.vtu": mesh})
-    _make_chain_run(
+    make_run(local, r1, outputs={"mesh.vtu": mesh})
+    make_run(
         local,
         r2,
         tags=["selected"],
         inputs={"mesh.vtu": mesh},
         outputs={"res.vtu": result},
     )
-    _make_chain_run(local, r3, outputs={"trash.vtu": b"unused"})
+    make_run(local, r3, outputs={"trash.vtu": b"unused"})
     for run_id in (r1, r2, r3):
         remote.push(local.get(run_id))
 
-    lineage = [item["run-id"] for item in remote.lineage(tags=["selected"])]
+    lineage = [item["id"] for item in remote.lineage(tags=["selected"])]
     assert lineage == [
         "00000000-0000-7000-8000-000000000002",
         "00000000-0000-7000-8000-000000000001",
@@ -182,7 +136,68 @@ def test_restic_lineage_prune_and_remove(repo: Path, tmp_path: Path) -> None:
     ]
 
 
-def test_push_rejects_mismatched_project_id(
+@needs_restic
+def test_restic_pull_runs_supports_lineage_and_tags(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = LocalStore(repo)
+    remote = ResticStore(tmp_path / "restic-archive", local.project)
+    mesh = b"mesh data"
+
+    r1 = "00000000-0000-7000-8000-000000000001"
+    r2 = "00000000-0000-7000-8000-000000000002"
+    r3 = "00000000-0000-7000-8000-000000000003"
+    make_run(local, r1, outputs={"mesh.vtu": mesh})
+    make_run(
+        local, r2, tags=["selected"], inputs={"mesh.vtu": mesh}, outputs={"out": b"ok"}
+    )
+    make_run(local, r3, outputs={"unused": b"x"})
+    for run_id in (r1, r2, r3):
+        remote.push(local.get(run_id))
+        local.get(run_id).remove()
+
+    # Pull r2 with --lineage restores r1 and r2 without redundant snapshots/dump calls.
+    calls: list[str] = []
+    original_run = remote._run  # noqa: SLF001
+
+    def traced(*args: str, **kwargs: Any) -> Any:
+        calls.append(args[0])
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(remote, "_run", traced)
+    pulled = remote.pull_runs([r2], lineage=True, local=local)
+    assert [p.name for p in pulled] == [r1, r2]
+    assert local.find(r3) is None
+    assert calls.count("snapshots") == 1
+    assert calls.count("dump") == 3
+    assert calls.count("restore") == 2
+
+    # Remove only r2; re-pulling with --lineage skips already-present ancestor r1.
+    local.get(r2).remove()
+    pulled_again = remote.pull_runs(tags=["selected"], lineage=True, local=local)
+    assert [p.name for p in pulled_again] == [r2]
+
+    # A corrupt local ancestor must not count as a successful lineage restore.
+    local.remove(r2)
+    (local.get(r1).directory / "outputs/mesh.vtu").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Artifact content mismatch"):
+        remote.pull_runs([r2], lineage=True, local=local)
+    assert local.find(r2) is None
+
+    # With overwrite=True, both r1 and r2 are restored.
+    overwritten = remote.pull_runs([r2], lineage=True, local=local, overwrite=True)
+    assert [p.name for p in overwritten] == [r1, r2]
+    local.get(r1).verify()
+
+    with pytest.raises(ValueError, match="Specify at least one"):
+        remote.pull_runs(local=local)
+    with pytest.raises(ValueError, match="No runs matched"):
+        remote.pull_runs(tags=["missing"], local=local)
+    with pytest.raises(FileNotFoundError, match="missing"):
+        remote.pull_runs(["missing"], lineage=True, local=local)
+
+
+def test_push_rejects_mismatched_project(
     repo: Path, saved: Path, tmp_path: Path
 ) -> None:
     remote = ResticStore(tmp_path / "restic-archive", "other-project")
@@ -190,12 +205,96 @@ def test_push_rejects_mismatched_project_id(
         remote.push(LocalStore(repo).get(saved.name))
 
 
+def test_push_checks_saved_artifacts_before_accessing_restic(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = LocalStore(repo)
+    saved = make_run(local, "saved", outputs={"result": b"good"})
+    (saved / "outputs/result").write_bytes(b"oops")
+    remote = ResticStore(tmp_path / "archive", local.project)
+
+    def unexpected_command(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("Invalid local records must never reach Restic")
+
+    monkeypatch.setattr(remote, "_run", unexpected_command)
+    with pytest.raises(ValueError, match="Artifact content mismatch"):
+        remote.push(local.get(saved))
+
+
+@needs_restic
+def test_interrupted_push_cannot_replace_the_last_complete_snapshot(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = LocalStore(repo)
+    record = local.get(make_run(local, "saved"))
+    remote = ResticStore(tmp_path / "archive", local.project)
+    first = remote.push(record)
+    record.edit(name="new name")
+    run = remote._run  # noqa: SLF001
+
+    def interrupt(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        result = run(*args, **kwargs)
+        if args[0] == "backup":
+            message = "stopped after backup"
+            raise InterruptedError(message)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, "_run", interrupt)
+        with pytest.raises(InterruptedError, match="stopped after backup"):
+            remote.push(record)
+
+    remote.gc()
+    assert remote.latest_snapshots()[0].snapshot_id == first
+    assert remote.show(record.id)["name"] == "saved"
+    assert remote.push(record) != first
+    assert remote.show(record.id)["name"] == "new name"
+
+
+@needs_restic
+def test_restore_preserves_unrelated_concurrent_and_damaged_records(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = LocalStore(repo)
+    directory = make_run(local, "saved", outputs={"result": b"archived"})
+    remote = ResticStore(tmp_path / "archive", local.project)
+    remote.push(local.get(directory))
+    metadata = local.show(directory)
+    write_yaml(directory / "run.yaml", {**metadata, "project": "unrelated"})
+    with pytest.raises(ValueError, match="different run"):
+        remote.pull("saved", local, overwrite=True)
+    assert local.show(directory)["project"] == "unrelated"
+
+    write_yaml(directory / "run.yaml", metadata)
+    local.remove("saved")
+    run = remote._run  # noqa: SLF001
+
+    def interfere(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        result = run(*args, **kwargs)
+        if args[0] == "restore":
+            if not directory.exists():
+                make_run(local, "saved", outputs={"result": b"concurrent"})
+            else:
+                staged = Path(args[args.index("--target") + 1])
+                (staged / "outputs/result").write_bytes(b"damaged")
+        return result
+
+    monkeypatch.setattr(remote, "_run", interfere)
+    with pytest.raises(FileExistsError):
+        remote.pull("saved", local)
+    with pytest.raises(ValueError, match="Artifact content mismatch"):
+        remote.pull("saved", local, overwrite=True)
+    assert (directory / "outputs/result").read_bytes() == b"concurrent"
+    local.get("saved").verify()
+    assert not list(directory.parent.glob(".cherries-pull-*"))
+
+
 @needs_restic
 @pytest.mark.parametrize(
     ("start_time", "date"),
     [
-        ("2026-01-01 00:15:00+14:00", Path("2026/01/01")),
-        ("2025-12-31 23:45:00-12:00", Path("2025/12/31")),
+        ("2026-01-01T00:15:00+14:00", Path("2026/01/01")),
+        ("2025-12-31T23:45:00-12:00", Path("2025/12/31")),
     ],
 )
 def test_round_trip_keeps_recorded_local_date_after_timezone_changes(
@@ -208,12 +307,12 @@ def test_round_trip_keeps_recorded_local_date_after_timezone_changes(
 ) -> None:
     local = LocalStore(repo)
     data = read_yaml(saved / "run.yaml")
-    data.update({"start-time": start_time, "end-time": start_time})
+    data["time"] = {"start": start_time, "end": start_time}
     write_yaml(saved / "run.yaml", data)
     original = local.runs_dir / date / saved.name
     original.parent.mkdir(parents=True, exist_ok=True)
     saved.rename(original)
-    remote = ResticStore(tmp_path / "restic", repo.name)
+    remote = ResticStore(tmp_path / "restic", local.project)
     try:
         with monkeypatch.context() as changed:
             changed.setenv("TZ", "Pacific/Honolulu")
@@ -235,18 +334,16 @@ def test_pull_rejects_ambiguous_local_id_before_restore(
     repo: Path, saved: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     local = LocalStore(repo)
-    remote = ResticStore(tmp_path / "restic", repo.name)
+    remote = ResticStore(tmp_path / "restic", local.project)
     remote.push(local.get(saved.name))
 
     duplicate = local.runs_dir / "2020/02/29" / saved.name
     shutil.copytree(saved, duplicate)
     data = read_yaml(duplicate / "run.yaml")
-    data.update(
-        {
-            "start-time": "2020-02-29 00:00:00+00:00",
-            "end-time": "2020-02-29 00:00:00+00:00",
-        }
-    )
+    data["time"] = {
+        "start": "2020-02-29T00:00:00+00:00",
+        "end": "2020-02-29T00:00:00+00:00",
+    }
     write_yaml(duplicate / "run.yaml", data)
 
     original_run = remote._run  # noqa: SLF001
@@ -264,23 +361,35 @@ def test_pull_rejects_ambiguous_local_id_before_restore(
 def test_restic_store_command_builder_respects_password_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for var in (
-        "RESTIC_PASSWORD",
-        "RESTIC_PASSWORD_FILE",
-        "RESTIC_PASSWORD_COMMAND",
-    ):
+    sources = ("RESTIC_PASSWORD", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND")
+    for var in sources:
         monkeypatch.delenv(var, raising=False)
     store = ResticStore(tmp_path / "archive", "study")
     assert "--insecure-no-password" in store._command("snapshots")  # noqa: SLF001
 
-    monkeypatch.setenv("RESTIC_PASSWORD", "secret")
-    assert "--insecure-no-password" not in store._command("snapshots")  # noqa: SLF001
+    key = tmp_path / "password file"
+    protected = ResticStore(tmp_path / "archive", "study", password_file=key)
+    base = ["restic", "-r", store.repository]
+    assert protected._command("snapshots") == [  # noqa: SLF001
+        *base,
+        "--password-file",
+        str(key),
+        "snapshots",
+    ]
+    for var in sources:
+        with monkeypatch.context() as patch:
+            patch.setenv(var, "override")
+            for remote in (store, protected):
+                assert remote._command("snapshots") == [*base, "snapshots"]  # noqa: SLF001
 
     url_store = ResticStore("sftp:nas:/archive/cherries", "study")
     assert url_store.repository == "sftp:nas:/archive/cherries"
 
     colon_path = ResticStore(tmp_path / "2026:11" / "archive", "study")
     assert colon_path.repository == str((tmp_path / "2026:11" / "archive").resolve())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_path = ResticStore("~/archive", "study")
+    assert tilde_path.repository == str((tmp_path / "archive").resolve())
     assert colon_path.list_metadata(limit=0) == []
     with pytest.raises(ValueError, match="non-negative"):
         colon_path.list_metadata(limit=-1)
@@ -370,6 +479,11 @@ def test_pull_rejects_broken_symlink_conflict_without_overwrite(
     local.get(saved.name).remove()
 
     saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(FileExistsError):
+        remote.pull(saved.name, local, overwrite=True)
+    assert saved.is_symlink()
+    saved.unlink()
     saved.symlink_to(tmp_path / "dangling-target")
     with pytest.raises(FileExistsError):
         remote.pull(saved.name, local)

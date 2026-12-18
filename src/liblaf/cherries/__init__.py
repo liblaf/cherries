@@ -1,5 +1,13 @@
 # Copyright (c) 2026 liblaf
-"""Record Python experiments as ordinary local files and portable remote archives."""
+"""Record Python experiments as ordinary local files and portable remote archives.
+
+[`run`][liblaf.cherries.run] returns the value produced by `main`.
+Recorded experiments save their files under
+`<main-repo>/cherries/runs/YYYY/mm/dd/<UUIDv7>/` shared across linked Git
+worktrees. The date comes from the original local `time.start` in `run.yaml`.
+Finishing after midnight or transferring across time zones keeps the same
+partition. See the [storage design](../../../design/cherries/storage.md).
+"""
 
 from ._runtime import (
     BaseConfig,

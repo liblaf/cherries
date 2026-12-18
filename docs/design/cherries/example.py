@@ -1,29 +1,14 @@
 # Copyright (c) 2026 liblaf
-"""Save as <study>/src/10-run.py; prepare data/mesh.vtu; run python src/10-run.py.
+"""Average the columns of data/points.csv and save the result in data/centroid.csv."""
 
-Registered paths stay inside study/data. Saved copies are recorded in
-run.yaml.artifacts with relative names, SHA-256 digests and byte sizes.
-tmp paths stay inside study/tmp and are never saved in a run. For execution
-without recording, use DEBUG=1 python src/10-run.py; run returns None.
-"""
-
-from pathlib import Path
-
-import pyvista as pv  # ty: ignore[import-not-found]
+import polars as pl
 
 from liblaf import cherries
 
 
-class Config(cherries.BaseConfig):
-    mesh: Path = cherries.input("mesh.vtu")
-    result: Path = cherries.output("result.vtu")
-
-
-def main(cfg: Config) -> None:
-    mesh = pv.read(cfg.mesh)
-    mesh.save(cherries.tmp("debug/intermediate.vtu"))
-    mesh.save(cfg.result)
-    cherries.log_metrics({"points": mesh.n_points, "cells": mesh.n_cells})
+def main() -> None:
+    points = pl.read_csv(cherries.input("points.csv"))
+    points.mean().write_csv(cherries.output("centroid.csv"))
 
 
 if __name__ == "__main__":

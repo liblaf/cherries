@@ -2,52 +2,61 @@
 # DO NOT EDIT!
 
 # ref: <https://github.com/oxsecurity/megalinter/blob/main/mega-linter-runner/generators/mega-linter/templates/mega-linter.yml>
-# ref: <https://megalinter.io>
+# ref: <https://megalinter.io/latest/>
 
 name: Shared / MegaLinter
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
 
 env:
+  # ref: <https://force-color.org/>
   FORCE_COLOR: 1
 
 jobs:
   mega-linter:
     name: MegaLinter
-    permissions:
-      contents: write
-      issues: write
-      pull-requests: write
     runs-on: ubuntu-latest
     environment:
-      name: mega-linter
+      name: bot
       deployment: false
-    outputs:
-      pull-request-url: ${{ steps.pr.outputs.pull-request-url }}
     steps:
-      - id: auth
-        name: Auth
-        uses: liblaf/actions/auth@ba7e8a8be5abc0d1e1bac89ccc58f86204c06a20 # v3
+      - id: app-token
+        if: >-
+          github.actor != 'dependabot[bot]' &&
+          (
+            github.event_name == 'push' ||
+            github.event.pull_request.head.repo.full_name == github.repository
+          )
+        name: Create GitHub App Token
+        uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: lint
         name: MegaLinter
-        uses: liblaf/megalinter-custom-flavor-all@16426421ee5bd0fb481cdad13b6a16ec40d16c0a # main
+        uses: liblaf/megalinter-custom-flavor-all@main
         env:
-          GITHUB_TOKEN: ${{ steps.auth.outputs.token }}
-          MEGALINTER_CONFIG: https://raw.githubusercontent.com/liblaf/megalinter-custom-flavor-all/refs/heads/main/.mega-linter.yml
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          MARKDOWN_SUMMARY_REPORTER: ${{ steps.app-token.outcome == 'success' }}
+          MEGALINTER_CONFIG: https://raw.githubusercontent.com/liblaf/megalinter-custom-flavor-all/refs/heads/main/.config/mega-linter.yaml
       - if: success() || failure()
-        name: Upload reports
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        name: Upload Reports
+        uses: actions/upload-artifact@v7
         with:
           name: mega-linter-reports
           path: |-
@@ -55,48 +64,23 @@ jobs:
             megalinter-reports
           include-hidden-files: true
       - if: success() || failure()
-        name: Remove MegaLinter reports
+        name: Add Summary
         run: |-
-          cp --target-directory='${{ runner.temp }}' --verbose 'megalinter-reports/megalinter-report.md'
-          sudo rm --force --recursive 'mega-linter.log' 'megalinter-reports'
-      - id: pr
-        if: steps.lint.outputs.has-updated-sources == 1 && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-        name: Create PR
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
+          cp --verbose 'megalinter-reports/megalinter-report.md' "$GITHUB_STEP_SUMMARY"
+          cp --verbose --target-directory='${{ runner.temp }}' 'megalinter-reports/megalinter-report.md'
+          sudo rm --force --recursive 'mega-linter.log' 'megalinter-reports/'
+      - if: steps.app-token.outcome == 'success' && (success() || failure())
+        name: Create Pull Request
+        uses: peter-evans/create-pull-request@v8
         with:
-          token: ${{ steps.auth.outputs.token }}
-          commit-message: "chore(mega-linter): apply linters automatic fixes"
-          branch: mega-linter/${{ github.head_ref || github.ref_name }}
+          token: ${{ steps.app-token.outputs.token }}
+          commit-message: "chore(mega-linter): apply automated fixes"
+          branch: mega-linter/${{ github.ref_name }}
           delete-branch: true
+          base: ${{ github.head_ref || github.ref_name }}
           sign-commits: true
-          title: "chore(mega-linter): apply linters automatic fixes"
+          title: "chore(mega-linter): apply automated fixes"
           body-path: ${{ runner.temp }}/megalinter-report.md
-          labels: |-
-            automerge
-            mega-linter
+          labels: automerge
           assignees: ${{ github.repository_owner }}
-
-  approve:
-    name: Approve
-    permissions:
-      pull-requests: write
-    needs:
-      - mega-linter
-    if: needs.mega-linter.outputs.pull-request-url
-    runs-on: ubuntu-latest
-    environment:
-      name: approve
-      deployment: false
-    steps:
-      - id: auth
-        name: Auth
-        uses: liblaf/actions/auth@ba7e8a8be5abc0d1e1bac89ccc58f86204c06a20 # v3
-        with:
-          client-id: ${{ vars.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-      - name: Approve
-        uses: liblaf/actions/approve@ba7e8a8be5abc0d1e1bac89ccc58f86204c06a20 # v3
-        with:
-          approve-token: ${{ steps.auth.outputs.token }}
-          pull: ${{ needs.mega-linter.outputs.pull-request-url }}
-          reviewer: ${{ steps.auth.outputs.committer-name }}
+          reviewers: ${{ github.repository_owner }}

@@ -1,12 +1,17 @@
 # Copyright (c) 2026 liblaf
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+from liblaf.cherries._io import run_directory, write_yaml
+from liblaf.cherries._storage import LocalStore
 
 
 def git(repo: Path, *args: str) -> str:
@@ -20,12 +25,21 @@ def git(repo: Path, *args: str) -> str:
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("CHERRIES_REMOTE", raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    remote = tmp_path / "remotes/experiment.git"
+    remote.parent.mkdir(parents=True)
+    subprocess.check_call(
+        ["git", "init", "--bare", "--initial-branch=main", str(remote)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     path = tmp_path / "experiment"
     path.mkdir()
-    git(path, "init")
+    git(path, "init", "--initial-branch=main")
     git(path, "config", "user.name", "Test")
     git(path, "config", "user.email", "test@example.com")
     (path / ".gitignore").write_text(
@@ -33,6 +47,9 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     git(path, "add", ".gitignore")
     git(path, "commit", "-m", "initial source")
+    git(path, "remote", "add", "origin", str(remote))
+    git(path, "push", "-u", "origin", "main")
+    git(path, "remote", "set-head", "origin", "main")
     return path
 
 
@@ -49,6 +66,7 @@ def execute(
         capture_output=True,
         text=True,
         check=check,
+        timeout=30,
         env={**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"},
     )
 
@@ -70,3 +88,63 @@ if __name__ == "__main__":
 """,
     )
     return next((repo / "cherries/runs").glob("*/*/*/*/run.yaml")).parent
+
+
+def make_run(
+    store: LocalStore,
+    run_id: str,
+    *,
+    start_time: str = "2026-11-15T08:00:00+08:00",
+    tags: list[str] | None = None,
+    inputs: dict[str, bytes] | None = None,
+    outputs: dict[str, bytes] | None = None,
+    unfinished: bool = False,
+) -> Path:
+    directory = run_directory(store.runs_dir, run_id, start_time, unfinished=unfinished)
+    (directory / "src").mkdir(parents=True)
+    (directory / "src/10-run.py").write_text("pass\n")
+    (directory / "logs").mkdir()
+    (directory / "logs/stdout.log").write_text("")
+    (directory / "logs/stderr.log").write_text("")
+    (directory / "logs/root.log").write_text("ok\n")
+    artifacts: dict[str, dict[str, dict[str, Any]]] = {
+        "inputs": {},
+        "outputs": {},
+    }
+    for role, files in (
+        ("inputs", inputs or {}),
+        ("outputs", outputs or {}),
+    ):
+        for name, payload in sorted(files.items()):
+            target = directory / role / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            artifacts[role][name] = {
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "size": len(payload),
+            }
+    write_yaml(
+        directory / "run.yaml",
+        {
+            "id": run_id,
+            "version": "9.0.0",
+            "project": store.project,
+            "name": run_id,
+            "tags": list(tags or []),
+            "extras": {},
+            "time": {
+                "start": start_time,
+                "end": None if unfinished else start_time,
+            },
+            "source": None
+            if unfinished
+            else {
+                "entry": "exp/2026/11/15/example/src/10-run.py",
+                "base": "a" * 40,
+                "head": "a" * 40,
+            },
+            "params": {},
+            "artifacts": artifacts,
+        },
+    )
+    return directory

@@ -5,86 +5,38 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
+import re
 import shutil
-import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from liblaf.cherries import _io
-from liblaf.cherries._io import copy, run_relative_path, uuid7, write_yaml
+from liblaf.cherries._io import copy, write_yaml
 from liblaf.cherries._storage import LocalStore, matches_filters, resolve_lineage
 
-
-def _make_run(
-    store: LocalStore,
-    run_id: str,
-    *,
-    start_time: str = "2026-11-15 08:00:00+08:00",
-    tags: list[str] | None = None,
-    inputs: dict[str, bytes] | None = None,
-    outputs: dict[str, bytes] | None = None,
-    unfinished: bool = False,
-) -> Path:
-    suffix = ".tmp" if unfinished else ""
-    directory = store.runs_dir / run_relative_path(run_id + suffix, start_time)
-    (directory / "src").mkdir(parents=True)
-    (directory / "src/10-run.py").write_text("pass\n")
-    (directory / "run.log").write_text("ok\n")
-    artifacts: dict[str, list[dict[str, Any]]] = {
-        "inputs": [],
-        "outputs": [],
-    }
-    for role, files in (
-        ("inputs", inputs or {}),
-        ("outputs", outputs or {}),
-    ):
-        for name, payload in sorted(files.items()):
-            target = directory / role / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(payload)
-            artifacts[role].append(
-                {
-                    "name": name,
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "size": len(payload),
-                }
-            )
-    write_yaml(
-        directory / "run.yaml",
-        {
-            "project-id": store.project_id,
-            "run-id": run_id,
-            "run-name": run_id,
-            "start-time": start_time,
-            "end-time": None if unfinished else start_time,
-            "tags": list(tags or []),
-            "params": {},
-            "base-commit": None if unfinished else "a" * 40,
-            "head-commit": None if unfinished else "a" * 40,
-            "metadata": {},
-            "artifacts": artifacts,
-        },
-    )
-    return directory
+from .conftest import execute, make_run
 
 
 def test_local_edit_add_and_verify(repo: Path, saved: Path, tmp_path: Path) -> None:
     local = LocalStore(repo)
     run = local.get(saved.name)
-    times = {key: run.metadata[key] for key in ("start-time", "end-time")}
+    times = dict(run.metadata["time"])
     run.edit(
         name="checked",
         description="verified",
         add_tags=["selected"],
-        metadata={"n": 1},
+        extras={"n": 1},
     )
-    assert {key: run.metadata[key] for key in times} == times
-    assert run.metadata["run-name"] == "checked"
+    assert run.metadata["time"] == times
+    assert run.metadata["name"] == "checked"
     assert run.metadata["description"] == "verified"
     assert "selected" in run.metadata["tags"]
+    assert run.metadata["extras"] == {"n": 1}
+
+    run.edit(unset_extras=["n"])
+    assert run.metadata["extras"] == {}
 
     attachment = tmp_path / "attachment"
     (attachment / "nested/empty").mkdir(parents=True)
@@ -111,23 +63,23 @@ def test_local_edit_add_and_verify(repo: Path, saved: Path, tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    "entry",
+    ("name", "entry"),
     [
-        {"name": "../escape", "sha256": "a" * 64, "size": 1},
-        {"name": "/absolute", "sha256": "a" * 64, "size": 1},
-        {"name": "nested//file", "sha256": "a" * 64, "size": 1},
-        {"name": "file", "sha256": "A" * 64, "size": 1},
-        {"name": "file", "sha256": "a" * 64, "size": -1},
-        {"name": "file", "sha256": "a" * 64, "size": True},
-        {"name": "file", "sha256": "a" * 64, "size": 1, "extra": 2},
+        ("../escape", {"sha256": "a" * 64, "size": 1}),
+        ("/absolute", {"sha256": "a" * 64, "size": 1}),
+        ("nested//file", {"sha256": "a" * 64, "size": 1}),
+        ("file", {"sha256": "A" * 64, "size": 1}),
+        ("file", {"sha256": "a" * 64, "size": -1}),
+        ("file", {"sha256": "a" * 64, "size": True}),
+        ("file", {"sha256": "a" * 64, "size": 1, "extra": 2}),
     ],
 )
 def test_corrupt_manifest_fails_verify(
-    repo: Path, saved: Path, entry: dict[str, Any]
+    repo: Path, saved: Path, name: str, entry: dict[str, Any]
 ) -> None:
     record = LocalStore(repo).get(saved.name)
     data = record.metadata
-    data["artifacts"]["outputs"] = [entry]
+    data["artifacts"]["outputs"] = {name: entry}
     write_yaml(record.directory / "run.yaml", data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         record.verify()
@@ -154,13 +106,16 @@ def test_verify_checks_log_and_date_mismatch_before_payloads(
     repo: Path, saved: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record = LocalStore(repo).get(saved.name)
-    (saved / "run.log").unlink()
-    with pytest.raises(ValueError, match=r"Missing run\.log"):
-        record.verify()
-    (saved / "run.log").write_text("ok\n")
+    for name in ("stdout.log", "stderr.log", "root.log"):
+        log_path = saved / "logs" / name
+        content = log_path.read_bytes()
+        log_path.unlink()
+        with pytest.raises(ValueError, match=rf"Missing logs/{re.escape(name)}"):
+            record.verify()
+        log_path.write_bytes(content)
 
     data = record.metadata
-    data["start-time"] = "1999-12-31 23:59:59-12:00"
+    data["time"]["start"] = "1999-12-31T23:59:59-12:00"
     write_yaml(saved / "run.yaml", data)
     original_open = Path.open
 
@@ -169,16 +124,16 @@ def test_verify_checks_log_and_date_mismatch_before_payloads(
         return original_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", no_payload_open)
-    with pytest.raises(ValueError, match="start-time"):
+    with pytest.raises(ValueError, match=r"time\.start"):
         record.verify()
 
 
 def test_remove_prunes_only_empty_dates_and_stops_at_cherries_root(repo: Path) -> None:
     store = LocalStore(repo)
-    first = _make_run(store, "first", start_time="2026-01-01 00:00:00+00:00")
-    same_day = _make_run(store, "same-day", start_time="2026-01-01 01:00:00+00:00")
-    next_day = _make_run(store, "next-day", start_time="2026-01-02 00:00:00+00:00")
-    next_month = _make_run(store, "next-month", start_time="2026-02-01 00:00:00+00:00")
+    first = make_run(store, "first", start_time="2026-01-01T00:00:00+00:00")
+    same_day = make_run(store, "same-day", start_time="2026-01-01T01:00:00+00:00")
+    next_day = make_run(store, "next-day", start_time="2026-01-02T00:00:00+00:00")
+    next_month = make_run(store, "next-month", start_time="2026-02-01T00:00:00+00:00")
     unrelated = store.root / "notes.txt"
     unrelated.write_text("keep")
 
@@ -196,6 +151,154 @@ def test_remove_prunes_only_empty_dates_and_stops_at_cherries_root(repo: Path) -
     assert store.root.is_dir()
 
 
+def test_local_operations_stay_in_the_selected_store(
+    repo: Path, tmp_path: Path
+) -> None:
+    local = LocalStore(repo)
+    saved = make_run(local, "saved", outputs={"result": b"original"})
+    other = tmp_path / "other-project"
+    shutil.copytree(saved, other)
+    with pytest.raises(ValueError, match="outside"):
+        local.get(other)
+    link = saved.parent / "linked"
+    link.symlink_to(other, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        local.get("linked")
+    link.unlink()
+
+    # Even a nested destination in an existing report tree must stay editable.
+    (saved / "assets").mkdir()
+    (saved / "assets/plots").symlink_to("../outputs")
+    attachment = tmp_path / "attachment"
+    (attachment / "plots").mkdir(parents=True)
+    (attachment / "plots/result").write_text("replacement")
+    run = local.get(saved)
+    with pytest.raises(ValueError, match="symlink"):
+        run.add(attachment / "plots/result", "assets/plots/result")
+    assert (saved / "outputs/result").read_bytes() == b"original"
+
+    (saved / "assets/tree").mkdir()
+    (saved / "assets/tree/plots").symlink_to("../../outputs")
+    with pytest.raises(ValueError, match="symlink"):
+        run.add(attachment, "assets/tree")
+    assert (saved / "outputs/result").read_bytes() == b"original"
+
+
+def test_prune_validates_all_records_before_deleting_any(repo: Path) -> None:
+    local = LocalStore(repo)
+    producer = make_run(local, "producer", outputs={"mesh": b"abc"})
+    consumer = make_run(local, "consumer", inputs={"mesh": b"abc"}, tags=["keep"])
+    unused = make_run(local, "unused")
+    data = local.show(consumer)
+    data["artifacts"]["inputs"]["mesh"]["size"] = -1
+    write_yaml(consumer / "run.yaml", data)
+
+    with pytest.raises(ValueError, match="size"):
+        local.prune(tags=["keep"])
+    assert producer.exists()
+    assert unused.exists()
+
+    data["artifacts"]["inputs"]["mesh"]["size"] = 3
+    data["id"] = "different-id"
+    write_yaml(consumer / "run.yaml", data)
+    with pytest.raises(ValueError, match="Run ID mismatch"):
+        local.prune(tags=["keep"])
+    assert producer.exists()
+    assert unused.exists()
+
+
+def test_prune_rejects_incomplete_or_ambiguous_metadata(repo: Path) -> None:
+    store = LocalStore(repo)
+    producer = make_run(store, "producer", outputs={"mesh": b"abc"})
+    consumer = make_run(store, "consumer", inputs={"mesh": b"abc"}, tags=["keep"])
+    manifest = consumer / "run.yaml"
+    # A last-key-wins parser would lose the input and prune its producer.
+    original = manifest.read_text()
+    manifest.write_text(original + "  inputs: {}\n")
+    with pytest.raises(ValueError, match="Duplicate YAML key"):
+        store.prune(tags=["keep"])
+    assert producer.exists()
+
+    manifest.write_text("run-id: consumer\nproject-id: experiment\n")
+    with pytest.raises(ValueError, match=r"legacy run\.yaml"):
+        store.prune(["producer"])
+    assert manifest.exists()
+
+
+def test_prune_stops_on_an_unreadable_partition(repo: Path) -> None:
+    store = LocalStore(repo)
+    make_run(store, "keep", tags=["keep"])
+    producer = make_run(store, "producer", outputs={"mesh": b"abc"})
+    hidden = make_run(
+        store,
+        "hidden",
+        start_time="2026-01-01T00:00:00+00:00",
+        inputs={"mesh": b"abc"},
+        tags=["keep"],
+    )
+    hidden.parent.chmod(0)
+    try:
+        if hidden.exists():
+            pytest.skip("Process can read a mode 000 directory")
+        with pytest.raises(PermissionError):
+            store.prune(tags=["keep"])
+    finally:
+        hidden.parent.chmod(0o755)
+    assert producer.exists()
+
+
+def test_explicit_project_limits_queries_archiving_and_cleanup(repo: Path) -> None:
+    primary = LocalStore(repo, "primary")
+    other = LocalStore(repo, "other")
+    make_run(primary, "selected", tags=["keep"])
+    make_run(primary, "unused")
+    protected = make_run(other, "protected")
+    pending = make_run(other, "active", unfinished=True)
+
+    assert {data["id"] for data in primary.list_metadata()} == {"selected", "unused"}
+    assert {r.id for r in primary.select_runs(all_runs=True)} == {"selected", "unused"}
+    with pytest.raises(ValueError, match="project"):
+        primary.remove(protected)
+    assert primary.prune(tags=["keep"], unfinished=True) == {
+        "keep": ["selected"],
+        "remove": ["unused"],
+    }
+    assert protected.exists()
+    assert pending.exists()
+    assert {r.id for r in LocalStore(repo).runs()} == {"selected", "protected"}
+
+
+def test_cleanup_skips_live_runs_but_can_remove_abandoned_runs(repo: Path) -> None:
+    local = LocalStore(repo)
+    make_run(local, "keep")
+    abandoned = make_run(local, "abandoned", unfinished=True)
+    execute(
+        repo,
+        """from pathlib import Path
+from liblaf import cherries
+from liblaf.cherries._storage import LocalStore
+
+store = LocalStore(Path(__file__).parent)
+cherries.start()
+active, = [r for r in store.runs(unfinished=True) if r.id != "abandoned"]
+try:
+    active.remove()
+except BlockingIOError:
+    pass
+else:
+    raise AssertionError("Removed an active experiment")
+for dry_run in (True, False):
+    plan = store.prune(["keep"], unfinished=True, dry_run=dry_run)
+    assert plan["remove"] == ["abandoned.tmp"]
+assert active.directory.exists()
+cherries.end()
+""",
+    )
+    assert not abandoned.exists()
+    assert not local.runs(unfinished=True)
+    assert len(local.runs()) == 2
+
+
 def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     repo: Path,
 ) -> None:
@@ -205,19 +308,19 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     report_data = b"final summary table"
     garbage = b"discarded branch bytes"
 
-    _make_run(store, "run-a", outputs={"mesh.vtu": mesh})
-    _make_run(store, "run-b", inputs={"mesh.vtu": mesh}, outputs={"sim.vtu": sim})
-    _make_run(
+    make_run(store, "run-a", outputs={"mesh.vtu": mesh})
+    make_run(store, "run-b", inputs={"mesh.vtu": mesh}, outputs={"sim.vtu": sim})
+    make_run(
         store,
         "run-c",
         tags=["selected"],
         inputs={"sim.vtu": sim, "empty.txt": b""},
         outputs={"summary.csv": report_data},
     )
-    _make_run(store, "run-dead", outputs={"empty.txt": b"", "trash.vtu": garbage})
-    pending = _make_run(store, "run-wip", unfinished=True)
+    make_run(store, "run-dead", outputs={"empty.txt": b"", "trash.vtu": garbage})
+    pending = make_run(store, "run-wip", unfinished=True)
 
-    assert [m["run-id"] for m in store.lineage(tags=["selected"])] == [
+    assert [m["id"] for m in store.lineage(tags=["selected"])] == [
         "run-c",
         "run-b",
         "run-a",
@@ -244,6 +347,49 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     assert not pending.exists()
 
 
+def test_select_runs_supports_all_tags_lineage_and_rejects_invalid_combos(
+    repo: Path,
+) -> None:
+    store = LocalStore(repo)
+    mesh = b"mesh"
+    make_run(store, "run-a", outputs={"mesh.vtu": mesh})
+    make_run(store, "run-b", tags=["selected"], inputs={"mesh.vtu": mesh})
+    make_run(store, "run-c", outputs={"other.txt": b"other"})
+    pending = make_run(store, "run-wip", unfinished=True)
+
+    assert [r.id for r in store.select_runs(all_runs=True)] == [
+        "run-a",
+        "run-b",
+        "run-c",
+    ]
+    assert [r.id for r in store.select_runs(tags=["selected"])] == ["run-b"]
+    assert [r.id for r in store.select_runs(tags=["selected"], lineage=True)] == [
+        "run-a",
+        "run-b",
+    ]
+    assert [r.id for r in store.select_runs(["run-b"], lineage=True)] == [
+        "run-a",
+        "run-b",
+    ]
+    with pytest.raises(ValueError, match="Cannot combine --all"):
+        store.select_runs(["run-a"], all_runs=True)
+    with pytest.raises(ValueError, match="Specify at least one"):
+        store.select_runs()
+    with pytest.raises(ValueError, match="No runs matched"):
+        store.select_runs(tags=["missing"])
+    with pytest.raises(ValueError, match="Unfinished"):
+        store.select_runs(["run-a", pending])
+    with pytest.raises(ValueError, match="Unfinished"):
+        store.select_runs([pending], lineage=True)
+    with pytest.raises(ValueError, match="Unfinished"):
+        store.lineage([pending])
+    with pytest.raises(ValueError, match="Unfinished"):
+        store.prune([pending])
+
+    with pytest.raises(ValueError, match="Invalid run ID"):
+        _io.validate_metadata({**store.get("run-a").metadata, "id": "../escape"})
+
+
 def test_resolve_lineage_rejects_unknown_seed() -> None:
     with pytest.raises(FileNotFoundError, match="missing"):
         resolve_lineage({}, ["missing"])
@@ -253,7 +399,7 @@ def test_edit_and_add_reject_unfinished_runs_and_validate_before_copy(
     repo: Path, saved: Path, tmp_path: Path
 ) -> None:
     store = LocalStore(repo)
-    pending = _make_run(store, "wip", unfinished=True)
+    pending = make_run(store, "wip", unfinished=True)
     asset = tmp_path / "plot.png"
     asset.write_bytes(b"img")
     with pytest.raises(ValueError, match="unfinished"):
@@ -277,10 +423,10 @@ def test_local_get_supports_ids_unfinished_ids_paths_and_detects_ambiguity(
     local = LocalStore(repo)
     assert local.get(saved.name).directory == saved
     assert local.get(saved).directory == saved
-    pending = _make_run(
+    pending = make_run(
         local,
         "unfinished",
-        start_time="2024-02-29 23:59:59+08:00",
+        start_time="2024-02-29T23:59:59+08:00",
         unfinished=True,
     )
     assert local.get("unfinished.tmp").directory == pending
@@ -291,12 +437,10 @@ def test_local_get_supports_ids_unfinished_ids_paths_and_detects_ambiguity(
     duplicate = local.runs_dir / "2020/02/29" / saved.name
     shutil.copytree(saved, duplicate)
     data = local.show(duplicate)
-    data.update(
-        {
-            "start-time": "2020-02-29 00:00:00+00:00",
-            "end-time": "2020-02-29 00:00:00+00:00",
-        }
-    )
+    data["time"] = {
+        "start": "2020-02-29T00:00:00+00:00",
+        "end": "2020-02-29T00:00:00+00:00",
+    }
     write_yaml(duplicate / "run.yaml", data)
     with pytest.raises(ValueError, match="Ambiguous run ID"):
         local.get(saved.name)
@@ -309,8 +453,8 @@ def test_local_list_metadata_filters_limits_and_rejects_corrupt_yaml(
     repo: Path, saved: Path
 ) -> None:
     local = LocalStore(repo)
-    assert [m["run-id"] for m in local.list_metadata(tags=["baseline"])] == [saved.name]
-    assert [m["run-id"] for m in local.list_metadata(search="initial")] == [saved.name]
+    assert [m["id"] for m in local.list_metadata(tags=["baseline"])] == [saved.name]
+    assert [m["id"] for m in local.list_metadata(search="initial")] == [saved.name]
     assert local.list_metadata(limit=0) == []
     with pytest.raises(ValueError, match="non-negative"):
         local.list_metadata(limit=-1)
@@ -319,59 +463,57 @@ def test_local_list_metadata_filters_limits_and_rejects_corrupt_yaml(
     with pytest.raises(TypeError, match="YAML mapping"):
         local.get(saved).verify()
 
-    # RunMeta requires canonical hyphenated keys and explicit base/head commit fields.
-    bad = local.get(_make_run(local, "bad-meta", unfinished=True))
+    # RunMeta requires structured fields and rejects incomplete source objects.
+    bad = local.get(make_run(local, "bad-meta", unfinished=True))
     data = bad.metadata
-    del data["head-commit"]
+    del data["version"]
     write_yaml(bad.directory / "run.yaml", data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         bad.verify()
 
-    half_set = local.get(_make_run(local, "half-commit", unfinished=True))
-    half_data = half_set.metadata
-    half_data["head-commit"] = "a" * 40
-    write_yaml(half_set.directory / "run.yaml", half_data)
-    with pytest.raises(ValueError, match="both be set or both be null"):
-        half_set.verify()
+    partial_source = local.get(make_run(local, "partial-source", unfinished=True))
+    partial_data = partial_source.metadata
+    partial_data["source"] = {"head": "a" * 40}
+    write_yaml(partial_source.directory / "run.yaml", partial_data)
+    with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
+        partial_source.verify()
 
-    null_desc = local.get(_make_run(local, "null-desc", unfinished=True))
+    bad_entry = local.get(make_run(local, "bad-entry", unfinished=True))
+    for bad_path in (
+        "../escape.py",
+        "exp/2026/11/15/example/run.py",
+        "exp/2026/11/15/example/src/diff.patch",
+    ):
+        bad_entry_data = bad_entry.metadata
+        bad_entry_data["source"] = {
+            "entry": bad_path,
+            "base": "a" * 40,
+            "head": "a" * 40,
+        }
+        write_yaml(bad_entry.directory / "run.yaml", bad_entry_data)
+        with pytest.raises(ValueError, match="source entry"):
+            bad_entry.verify()
+
+    null_desc = local.get(make_run(local, "null-desc", unfinished=True))
     null_desc_data = {**null_desc.metadata, "description": None}
     write_yaml(null_desc.directory / "run.yaml", null_desc_data)
     with pytest.raises(ValueError, match="description must be a string or omitted"):
         null_desc.verify()
 
-    # Duplicate and file/directory conflicting artifact names fail validation.
-    conflict = local.get(_make_run(local, "conflict-meta", unfinished=True))
+    # File/directory conflicting artifact names and list-shaped artifacts fail validation.
+    conflict = local.get(make_run(local, "conflict-meta", unfinished=True))
     conflict_data = conflict.metadata
-    conflict_data["artifacts"]["outputs"] = [
-        {"name": "a", "sha256": "0" * 64, "size": 0},
-        {"name": "a/b", "sha256": "0" * 64, "size": 0},
-    ]
+    conflict_data["artifacts"]["outputs"] = {
+        "a": {"sha256": "0" * 64, "size": 0},
+        "a/b": {"sha256": "0" * 64, "size": 0},
+    }
     write_yaml(conflict.directory / "run.yaml", conflict_data)
     with pytest.raises(ValueError, match="conflict"):
         conflict.verify()
-    conflict_data["artifacts"]["outputs"] = [
-        {"name": "a", "sha256": "0" * 64, "size": 0},
-        {"name": "a", "sha256": "0" * 64, "size": 0},
-    ]
+    conflict_data["artifacts"]["outputs"] = []
     write_yaml(conflict.directory / "run.yaml", conflict_data)
-    with pytest.raises(ValueError, match="Duplicate"):
+    with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         conflict.verify()
-
-
-def test_uuid7_is_monotonic_and_rfc9562_valid_across_carries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(_io, "_last_ms", 1_700_000_000_000)
-    monkeypatch.setattr(_io, "_last_rand", (1 << 74) - 2)
-    monkeypatch.setattr(_io.time, "time_ns", lambda: 1_700_000_000_000 * 1_000_000)
-    ids = [uuid7() for _ in range(4)]
-    assert ids == sorted(ids)
-    assert len(set(ids)) == 4
-    for raw in ids:
-        parsed = uuid.UUID(raw)
-        assert parsed.version == 7
-        assert parsed.variant == uuid.RFC_4122
 
 
 def test_copy_falls_back_from_reflink_and_fails_fast_on_missing_source(
@@ -396,7 +538,7 @@ def test_copy_falls_back_from_reflink_and_fails_fast_on_missing_source(
 
 def test_matches_filters_uses_strict_json_equality_for_booleans() -> None:
     metadata = {
-        "run-name": "run",
+        "name": "run",
         "tags": ["a"],
         "params": {
             "flag": True,
@@ -429,13 +571,15 @@ def test_edit_order_add_edge_cases_and_verify_symlink_rejection(
     assert "description" not in run.metadata
     run.edit(description="restored")
     keys = list(run.metadata)
-    assert keys.index("description") == keys.index("run-name") + 1
+    assert keys.index("description") == keys.index("name") + 1
     assert keys[-1] == "artifacts"
 
     with pytest.raises(ValueError, match="both description and clear_description"):
         run.edit(description="x", clear_description=True)
     with pytest.raises(TypeError, match="add_tags"):
         run.edit(add_tags="selected")
+    with pytest.raises(TypeError, match="unset_extras"):
+        run.edit(unset_extras="key")
 
     # Missing source, file/dir replacement, self-nesting, and symlinked subdir copy.
     with pytest.raises(FileNotFoundError):
@@ -470,6 +614,12 @@ def test_edit_order_add_edge_cases_and_verify_symlink_rejection(
     with pytest.raises(ValueError, match="Symlink"):
         run.verify()
     (saved / "outputs/link.txt").unlink()
+
+    # Unexpected files in src/ and invalid diff.patch fail verify.
+    (saved / "src/extra.py").write_text("extra\n")
+    with pytest.raises(ValueError, match="Unexpected files"):
+        run.verify()
+    (saved / "src/extra.py").unlink()
 
     (saved / "src/diff.patch").unlink(missing_ok=True)
     (saved / "src/diff.patch").mkdir()

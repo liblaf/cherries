@@ -1,6 +1,6 @@
 # Copyright (c) 2026 liblaf
-# ruff: noqa: EM102, TRY003
-"""Non-invasive base-commit, head-commit, and diff.patch capture, rejecting dirty LFS/submodules."""
+# ruff: noqa: EM101, EM102, TRY003
+"""Non-invasive source.base, source.head, project, and diff.patch capture."""
 
 from __future__ import annotations
 
@@ -10,11 +10,14 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
-_BASE_REFS = (
-    "refs/remotes/origin/HEAD",
-    "refs/remotes/origin/main",
-    "refs/heads/main",
+_BASE_REF = "refs/remotes/origin/HEAD"
+# Apply the same exclusions to worktree changes and commits ahead of the base.
+_SOURCE_EXCLUDES = tuple(
+    f":(top,exclude,glob){directory}{suffix}"
+    for directory in ("cherries", "exp/**/assets", "exp/**/data", "exp/**/tmp")
+    for suffix in ("", "/**")
 )
 
 
@@ -22,8 +25,8 @@ _BASE_REFS = (
 class SourceCapture:
     """Captured durable base commit, HEAD commit, and binary patch from base."""
 
-    base_commit: str
-    head_commit: str
+    base: str
+    head: str
     patch: bytes
 
 
@@ -37,6 +40,7 @@ def _git(
     result = subprocess.run(
         [
             "git",
+            "--no-optional-locks",
             "-c",
             "gc.auto=0",
             "-c",
@@ -56,20 +60,6 @@ def _git(
             f"{result.stderr.decode(errors='replace').strip()}"
         )
     return result.stdout if result.returncode == 0 else b""
-
-
-def _excluded(name: str) -> bool:
-    parts = Path(name).parts
-    return bool(
-        parts
-        and (
-            parts[0] == "cherries"
-            or (
-                parts[0] == "exp"
-                and any(part in {"assets", "data", "tmp"} for part in parts[1:])
-            )
-        )
-    )
 
 
 def _reject_dirty_lfs(repo: Path, paths: Sequence[str]) -> None:
@@ -102,8 +92,18 @@ def root(path: Path) -> Path:
     ).resolve()
 
 
+def main_root(path: Path) -> Path:
+    """Return the main repository directory shared across all Git worktrees."""
+    resolved = path.resolve()
+    raw = Path(
+        os.fsdecode(_git(resolved, "rev-parse", "--git-common-dir").rstrip(b"\r\n"))
+    )
+    common = (raw if raw.is_absolute() else (resolved / raw)).resolve()
+    return common.parent if common.name == ".git" else common
+
+
 def _clean_submodule_head(path: Path, name: str) -> str:
-    if _git(path, "status", "--porcelain=v1", "--ignore-submodules=none"):
+    if _git(path, "status", "--porcelain=v1", "-uall", "--ignore-submodules=none"):
         raise RuntimeError(f"Dirty submodule is not supported: {name}")
     head = _git(path, "rev-parse", "--verify", "HEAD", required=False).decode().strip()
     if not head:
@@ -123,6 +123,8 @@ def _inspect(repo: Path) -> tuple[str, list[str], list[str], dict[str, str]]:
         "-uall",
         "--no-renames",
         "--ignore-submodules=none",
+        "--",
+        *_SOURCE_EXCLUDES,
     )
     present: list[str] = []
     removed: list[str] = []
@@ -132,8 +134,6 @@ def _inspect(repo: Path) -> tuple[str, list[str], list[str], dict[str, str]]:
             continue
         code = entry[:2]
         name = os.fsdecode(entry[3:]).rstrip("/")
-        if _excluded(name):
-            continue
         path = repo / name
         if path.is_symlink() or path.is_file():
             present.append(name)
@@ -153,18 +153,52 @@ def _inspect(repo: Path) -> tuple[str, list[str], list[str], dict[str, str]]:
     return head, present, removed, submodules
 
 
+def _project_from_url(url: str) -> str:
+    raw = url.strip()
+    if not raw:
+        raise RuntimeError("Git origin remote URL is empty")
+    if "://" in raw:
+        path = urlsplit(raw).path
+    elif (
+        ":" in raw
+        and not raw.startswith(("/", "./", "../"))
+        and "/" not in raw.split(":", 1)[0]
+    ):
+        path = raw.split(":", 1)[1]
+    else:
+        path = raw
+    name = path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+    if not name or name in {".", ".."}:
+        raise RuntimeError(f"Cannot extract project name from remote URL: {url!r}")
+    return name
+
+
+def project(repo: Path) -> str:
+    """Extract the default project name from the repository's origin remote URL."""
+    repo = repo.resolve()
+    url = _git(repo, "remote", "get-url", "origin", required=False).decode().strip()
+    if not url:
+        raise RuntimeError(f"Git repository has no origin remote URL: {repo}")
+    return _project_from_url(url)
+
+
 def _base_commit(repo: Path, head: str) -> str:
-    for ref in _BASE_REFS:
-        if base := (
-            _git(repo, "merge-base", head, ref, required=False).decode().strip()
-        ):
-            return base
-    return head
+    if not _git(repo, "rev-parse", "--verify", "--quiet", _BASE_REF, required=False):
+        raise RuntimeError(
+            f"Git repository has no {_BASE_REF} "
+            f"(run 'git remote set-head origin --auto'): {repo}"
+        )
+    base = _git(repo, "merge-base", head, _BASE_REF, required=False).decode().strip()
+    if not base:
+        raise RuntimeError(f"HEAD has no common ancestor with {_BASE_REF}: {repo}")
+    return base
 
 
 def preflight(repo: Path) -> None:
-    """Fail fast before running if HEAD is missing or LFS/submodules are dirty."""
-    _inspect(repo.resolve())
+    """Fail fast before running if HEAD, origin/HEAD, or LFS/submodules are invalid."""
+    repo = repo.resolve()
+    head, _, _, _ = _inspect(repo)
+    _base_commit(repo, head)
 
 
 def capture(repo: Path) -> SourceCapture:
@@ -173,11 +207,18 @@ def capture(repo: Path) -> SourceCapture:
     head, present, removed, submodules = _inspect(repo)
     base = _base_commit(repo, head)
     if base == head and not present and not removed and not submodules:
-        return SourceCapture(base_commit=base, head_commit=head, patch=b"")
+        return SourceCapture(base=base, head=head, patch=b"")
     with tempfile.TemporaryDirectory(prefix="cherries-index-") as folder:
+        # git add writes blobs even with a temporary index. Read existing objects
+        # through an alternate and discard all new ones along with the index.
+        objects = Path(folder) / "objects"
+        (objects / "info").mkdir(parents=True)
+        (objects / "info/alternates").write_bytes(
+            _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+        )
         env = {
             "GIT_INDEX_FILE": str(Path(folder) / "index"),
-            "GIT_LITERAL_PATHSPECS": "1",
+            "GIT_OBJECT_DIRECTORY": str(objects),
         }
         _git(repo, "read-tree", head, env=env)
         for name, oid in submodules.items():
@@ -204,6 +245,7 @@ def capture(repo: Path) -> SourceCapture:
         if present:
             _git(
                 repo,
+                "--literal-pathspecs",
                 "add",
                 "--force",
                 "--pathspec-from-file=-",
@@ -216,6 +258,7 @@ def capture(repo: Path) -> SourceCapture:
             "diff",
             "--cached",
             "--binary",
+            "--unified=3",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
@@ -225,6 +268,8 @@ def capture(repo: Path) -> SourceCapture:
             "--src-prefix=a/",
             "--dst-prefix=b/",
             base,
+            "--",
+            *_SOURCE_EXCLUDES,
             env=env,
         )
-    return SourceCapture(base_commit=base, head_commit=head, patch=patch)
+    return SourceCapture(base=base, head=head, patch=patch)

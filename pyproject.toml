@@ -1,35 +1,25 @@
-#:schema https://json.schemastore.org/pyproject.json
+#:schema https://raw.githubusercontent.com/SchemaStore/schemastore/master/src/schemas/json/pyproject.json
 # ref: <https://packaging.python.org/en/latest/specifications/pyproject-toml/>
 
 [project]
 name = "liblaf-cherries"
 description = "Python experiment records as ordinary local files, Git patches, Parquet metrics, and Restic archives."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 license = "MIT"
-authors = [
-  { name = "liblaf", email = "30631553+liblaf@users.noreply.github.com" }
-]
-keywords = [
-  "experiment-tracking",
-  "git",
-  "parquet",
-  "pydantic",
-  "reproducibility",
-  "restic"
-]
+authors = [{ name = "liblaf", email = "30631553+liblaf@users.noreply.github.com" }]
+keywords = ["experiment-tracking", "git", "parquet", "pydantic", "reproducibility", "restic"]
 classifiers = [
+  # ref: <https://pypi.org/classifiers/>
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Software Development",
   "Topic :: Software Development :: Bug Tracking",
   "Topic :: Software Development :: Debuggers",
@@ -41,43 +31,41 @@ classifiers = [
   "Typing :: Typed"
 ]
 dependencies = [
+  "liblaf-logging>=0.2.0",
   "polars>=1.41.2",
-  "pydantic>=2.12",
+  "pydantic>=2.12; python_version < '3.15'",
+  "pydantic>=2.14; python_version >= '3.15'",
   "pyyaml>=6.0.3",
 ]
 dynamic = ["version"]
 
-[project.scripts]
-cherries = "liblaf.cherries._cli:main"
-
 [project.urls]
+# ref: <https://packaging.python.org/en/latest/specifications/well-known-project-urls/#well-known-labels>
 "Changelog" = "https://github.com/liblaf/cherries/blob/main/CHANGELOG.md"
 "Documentation" = "https://liblaf.github.io/cherries/"
+"Funding" = "https://github.com/liblaf/cherries?sponsor=1"
 "Homepage" = "https://github.com/liblaf/cherries"
 "Issue Tracker" = "https://github.com/liblaf/cherries/issues"
 "Release Notes" = "https://github.com/liblaf/cherries/releases"
 "Source Code" = "https://github.com/liblaf/cherries"
 
+[project.scripts]
+cherries = "liblaf.cherries._cli:main"
+
 [dependency-groups]
-build = ["check-wheel-contents>=0.6", "hatch>=1", "twine>=6"]
-docs = [
-  "griffe-fieldz>=0.5",
-  "griffe-inherited-docstrings>=1",
-  "griffe-pydantic>=1",
-  "griffe-warnings-deprecated>=1",
-  "mkdocstrings[python]>=1",
-  "zensical>=0.0.30"
-]
-lint = ["import-linter[ui]>=2", "ruff>=0.15"]
-nox = ["liblaf-nox-recipes>=0.1", "nox>=2026", "nox-uv>=0.7"]
-test = ["pytest>=9", "pytest-cov>=7", "pytest-randomly>=4"]
+build = ["check-wheel-contents>=0.6", "twine>=7"]
+docs = ["griffe-fieldz>=0.5", "griffe-pydantic>=1", "griffe-warnings-deprecated>=1", "mkdocstrings[python]>=1", "zensical>=0.1"]
+lint = ["import-linter>=2", "ruff>=0.17", "ty>=1"]
+nox = ["nox>=2026"]
+test = ["pytest>=9.1", "pytest-codspeed>=5", "pytest-cov>=7", "pytest-randomly>=5"]
 
 [build-system]
-requires = ["hatch-vcs", "hatchling"]
+requires = ["hatch-vcs>=0.5", "hatchling>=1"]
 build-backend = "hatchling.build"
 
-[tool.check-wheel-contents]
-ignore = ["W002"]
+[tool.coverage.report]
+include_namespace_packages = true
+show_missing = true
 
 [tool.coverage.run]
 branch = true
@@ -105,19 +93,31 @@ name = "Acyclic siblings"
 type = "acyclic_siblings"
 
 [tool.pytest]
-addopts = [
-  "--doctest-modules",
-  "--import-mode=importlib",
-  "--junitxml=junit.xml",
-  "--showlocals"
-]
+addopts = ["--doctest-modules", "--import-mode=importlib", "--junitxml=junit.xml", "--report-chars=a", "--showlocals"]
 consider_namespace_packages = true
+filterwarnings = ["error"]
 junit_family = "legacy"
 strict = true
-testpaths = ["src", "tests"]
+testpaths = ["benches", "src", "tests"]
 
 [tool.ruff]
-extend = ".config/linters/.ruff.toml"
+extend = ".config/ruff.toml"
+
+[tool.ruff.lint]
+extend-select = ["A", "SLF001"]
+ignore = ["PLR2004", "S101"]
+
+# ref: <https://docs.astral.sh/ty/coming-from-mypy-or-pyright/#recommended-configuration>
+[tool.ty.analysis]
+strict-equality-semantics = true
+strict-generic-narrowing = true
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+possibly-unresolved-reference = "warn"
+unsound-return = "error"
+unsound-yield = "error"
 
 [tool.uv]
+cache-keys = [{ dir = "src" }, { file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 default-groups = "all"
