@@ -156,21 +156,21 @@ def test_restic_pull_runs_supports_lineage_and_tags(
         remote.push(local.get(run_id))
         local.get(run_id).remove()
 
-    # Pull r2 with --lineage restores r1 and r2 without redundant snapshots/dump calls.
-    calls: list[str] = []
+    # Pull r2 with --lineage uses push-warmed cache (0 dumps) without redundant snapshots calls.
+    calls: list[tuple[str, ...]] = []
     original_run = remote._run  # noqa: SLF001
 
     def traced(*args: str, **kwargs: Any) -> Any:
-        calls.append(args[0])
+        calls.append(args)
         return original_run(*args, **kwargs)
 
     monkeypatch.setattr(remote, "_run", traced)
     pulled = remote.pull_runs([r2], lineage=True, local=local)
     assert [p.name for p in pulled] == [r1, r2]
     assert local.find(r3) is None
-    assert calls.count("snapshots") == 1
-    assert calls.count("dump") == 3
-    assert calls.count("restore") == 2
+    assert sum(1 for c in calls if c[0] == "snapshots") == 1
+    assert sum(1 for c in calls if c[0] == "dump") == 0
+    assert sum(1 for c in calls if c[0] == "restore") == 2
 
     # Remove only r2; re-pulling with --lineage skips already-present ancestor r1.
     local.get(r2).remove()
@@ -365,11 +365,12 @@ def test_restic_store_command_builder_respects_password_env(
     for var in sources:
         monkeypatch.delenv(var, raising=False)
     store = ResticStore(tmp_path / "archive", "study")
-    assert "--insecure-no-password" in store._command("snapshots")  # noqa: SLF001
+    base = ["restic", "-r", store.repository]
+    assert store._command("snapshots") == [*base, "snapshots"]  # noqa: SLF001
+    assert "--insecure-no-password" not in store._command("snapshots")  # noqa: SLF001
 
     key = tmp_path / "password file"
     protected = ResticStore(tmp_path / "archive", "study", password_file=key)
-    base = ["restic", "-r", store.repository]
     assert protected._command("snapshots") == [  # noqa: SLF001
         *base,
         "--password-file",
@@ -391,13 +392,99 @@ def test_restic_store_command_builder_respects_password_env(
     tilde_path = ResticStore("~/archive", "study")
     assert tilde_path.repository == str((tmp_path / "archive").resolve())
     assert colon_path.list_metadata(limit=0) == []
+    assert colon_path.list_snapshots(limit=0) == []
     with pytest.raises(ValueError, match="non-negative"):
         colon_path.list_metadata(limit=-1)
+    with pytest.raises(ValueError, match="non-negative"):
+        colon_path.list_snapshots(limit=-1)
 
     with pytest.raises(ValueError, match="Invalid Restic project tag"):
         ResticStore(tmp_path / "archive", "bad,name")
     with pytest.raises(ValueError, match="must not be empty"):
         ResticStore("")
+
+
+@needs_restic
+def test_restic_fails_fast_without_password_and_list_snapshots_avoids_dump(
+    repo: Path, saved: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = LocalStore(repo)
+    remote = ResticStore(tmp_path / "archive", local.project)
+    for var in ("RESTIC_PASSWORD", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND"):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(RuntimeError, match="password"):
+        remote.push(local.get(saved.name))
+    assert not (tmp_path / "archive").exists()
+
+    monkeypatch.setenv("RESTIC_PASSWORD", "secret")
+    snap_id = remote.push(local.get(saved.name))
+    calls: list[str] = []
+    original_run = remote._run  # noqa: SLF001
+
+    def traced(*args: str, **kwargs: Any) -> Any:
+        calls.append(args[0])
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(remote, "_run", traced)
+    (snap,) = remote.list_snapshots(limit=5)
+    assert snap.snapshot_id == snap_id
+    assert snap.short_id == snap_id[:8]
+    assert snap.run_id == saved.name
+    assert snap.project == local.project
+    assert snap.files is not None
+    assert snap.files > 0
+    assert snap.size is not None
+    assert snap.size > 0
+    assert calls == ["snapshots"]
+
+
+@needs_restic
+def test_restic_yaml_cache_and_concurrent_no_lock_dump(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = LocalStore(repo)
+    remote = ResticStore(tmp_path / "archive", local.project)
+    mesh = b"mesh data"
+    r1 = "00000000-0000-7000-8000-000000000001"
+    r2 = "00000000-0000-7000-8000-000000000002"
+    r3 = "00000000-0000-7000-8000-000000000003"
+    make_run(local, r1, outputs={"mesh.vtu": mesh})
+    make_run(local, r2, inputs={"mesh.vtu": mesh}, outputs={"out": b"ok"})
+    make_run(local, r3, outputs={"unused": b"x"})
+    for run_id in (r1, r2, r3):
+        remote.push(local.get(run_id))
+
+    calls: list[tuple[str, ...]] = []
+    original_run = remote._run  # noqa: SLF001
+
+    def traced(*args: str, **kwargs: Any) -> Any:
+        calls.append(args)
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(remote, "_run", traced)
+    # Warm cache from push uses zero dump calls.
+    assert [m["id"] for m in remote.lineage([r2])] == [r2, r1]
+    assert not [c for c in calls if c[0] == "dump"]
+
+    # Cold cache fetches concurrently with dump --no-lock and repopulates cache.
+    calls.clear()
+    shutil.rmtree(remote._cache_dir())  # noqa: SLF001
+    assert [m["id"] for m in remote.lineage([r2])] == [r2, r1]
+    dump_calls = [c for c in calls if c[0] == "dump"]
+    assert len(dump_calls) == 3
+    assert all("--no-lock" in c for c in dump_calls)
+
+    # Corrupt cache entry falls back cleanly to a single dump.
+    calls.clear()
+    cache_files = sorted(remote._cache_dir().glob("*.yaml"))  # noqa: SLF001
+    assert len(cache_files) == 3
+    cache_files[0].write_text("not: [valid", encoding="utf-8")
+    assert [m["id"] for m in remote.lineage([r2])] == [r2, r1]
+    assert len([c for c in calls if c[0] == "dump"]) == 1
+
+    # Removing a run evicts its cached YAML.
+    remote.remove(r3)
+    assert len(list(remote._cache_dir().glob("*.yaml"))) == 2  # noqa: SLF001
 
 
 def test_latest_snapshots_orders_rfc3339_timestamps_across_offsets(
@@ -443,8 +530,6 @@ def test_remote_rejects_unfinished_and_breaks_timestamp_ties_deterministically(
     store = ResticStore(tmp_path / "archive", "study")
     with pytest.raises(ValueError, match="--unfinished"):
         store.list_metadata(unfinished=True)
-    with pytest.raises(ValueError, match="--unfinished"):
-        store.prune(tags=["selected"], unfinished=True)
 
     tied = [
         {
@@ -491,3 +576,25 @@ def test_pull_rejects_broken_symlink_conflict_without_overwrite(
     assert restored == saved
     assert not restored.is_symlink()
     local.get(saved.name).verify()
+
+
+@needs_restic
+def test_pull_runs_fails_fast_on_existing_seed_before_restoring_ancestors(
+    repo: Path, tmp_path: Path
+) -> None:
+    local = LocalStore(repo)
+    remote = ResticStore(tmp_path / "restic-preflight", local.project)
+    shared = b"shared-mesh"
+    r1 = "00000000-0000-7000-8000-000000000101"
+    r2 = "00000000-0000-7000-8000-000000000102"
+    make_run(local, r1, outputs={"mesh.vtu": shared})
+    make_run(local, r2, inputs={"mesh.vtu": shared}, outputs={"out.txt": b"done"})
+    remote.push(local.get(r1))
+    remote.push(local.get(r2))
+
+    # Delete ancestor r1 locally while keeping seed r2 locally.
+    local.get(r1).remove()
+    with pytest.raises(FileExistsError):
+        remote.pull_runs([r2], local=local, lineage=True, overwrite=False)
+    # Failing on r2 must not leave r1 half-restored.
+    assert [r.id for r in local.runs()] == [r2]

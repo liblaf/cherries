@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 import stat
+import sys
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,8 +20,10 @@ import polars as pl
 from . import _git
 from ._io import (
     ARTIFACT_ROLES,
+    METRIC_SCHEMA,
     ArtifactEntry,
     Artifacts,
+    Pathish,
     RunMeta,
     artifact_files,
     copy,
@@ -33,7 +37,6 @@ from ._io import (
     validate_metadata,
     write_yaml,
 )
-from ._runtime import METRIC_SCHEMA
 
 _DATE_PATTERN = "????/??/??"
 _RUN_PATTERN = _DATE_PATTERN + "/*"
@@ -233,9 +236,25 @@ class LocalStore:
             parents = children
         return parents
 
+    def _resolve_store_path(self, candidate: Path) -> Path:
+        normalized = Path(os.path.normpath(candidate.absolute()))
+        if normalized.is_relative_to(self.runs_dir):
+            return self._checked_directory(normalized)
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(self.runs_dir):
+            if normalized.is_symlink():
+                raise ValueError(f"Run directory contains a symlink: {candidate}")
+            current = self.runs_dir
+            for part in resolved.relative_to(self.runs_dir).parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ValueError(f"Run directory contains a symlink: {candidate}")
+            return self._checked_directory(resolved)
+        raise ValueError(f"Run directory is outside {self.runs_dir}: {candidate}")
+
     def _records(
         self, *, unfinished: bool = False
-    ) -> Iterator[tuple[RunRecord, dict[str, Any]]]:
+    ) -> Iterator[tuple[Run, dict[str, Any]]]:
         directories = (
             path
             for day in self._days()
@@ -243,12 +262,21 @@ class LocalStore:
             if path.name.endswith(".tmp") == unfinished and _has_record(path)
         )
         for directory in sorted(directories, key=lambda path: path.name, reverse=True):
-            record = RunRecord(self._checked_directory(directory), self)
-            data = record.metadata
+            record = Run(self._checked_directory(directory), self)
+            try:
+                data = record.metadata
+            except FileNotFoundError:
+                if unfinished:
+                    continue
+                raise
+            except ValueError:
+                if unfinished and not directory.exists():
+                    continue
+                raise
             if self._project is None or data["project"] == self._project:
                 yield record, data
 
-    def runs(self, *, unfinished: bool = False) -> list[RunRecord]:
+    def runs(self, *, unfinished: bool = False) -> list[Run]:
         return [record for record, _ in self._records(unfinished=unfinished)]
 
     def find(self, name: str) -> Path | None:
@@ -259,21 +287,26 @@ class LocalStore:
             raise ValueError(f"Ambiguous run ID: {name}")
         return self._checked_directory(matches[0]) if matches else None
 
-    def get(self, run: str | Path) -> RunRecord:
-        candidate = Path(run)
-        if _has_record(candidate):
-            directory = self._checked_directory(candidate.absolute())
-        else:
-            directory = self.find(str(run))
+    def get(self, run: str | Path) -> Run:
+        if isinstance(run, str) and is_valid_run_id(run):
+            directory = self.find(run)
             if directory is None:
                 raise FileNotFoundError(run)
-        record = RunRecord(directory, self)
+        else:
+            candidate = Path(run)
+            if not _has_record(candidate):
+                raise FileNotFoundError(run)
+            directory = self._resolve_store_path(candidate)
+        record = Run(directory, self)
         if self._project is not None and record.metadata["project"] != self._project:
             raise ValueError(f"Run {record.id} is outside project {self._project!r}")
         return record
 
     def show(self, run: str | Path) -> dict[str, Any]:
-        return self.get(run).metadata
+        record = self.get(run)
+        data = record.metadata
+        record.verify_metadata(data, check_path=False)
+        return data
 
     def remove(self, run: str | Path) -> None:
         self.get(run).remove()
@@ -292,15 +325,16 @@ class LocalStore:
         if limit == 0:
             return []
         matches: list[dict[str, Any]] = []
-        for _, data in self._records(unfinished=unfinished):
+        for record, data in self._records(unfinished=unfinished):
+            record.verify_metadata(data, check_path=False)
             if matches_filters(data, tags=tags, params=params, search=search):
                 matches.append(data)
                 if len(matches) >= limit:
                     break
         return matches
 
-    def _completed(self) -> tuple[dict[str, RunRecord], dict[str, dict[str, Any]]]:
-        completed: dict[str, RunRecord] = {}
+    def _completed(self) -> tuple[dict[str, Run], dict[str, dict[str, Any]]]:
+        completed: dict[str, Run] = {}
         metadata: dict[str, dict[str, Any]] = {}
         for record, data in self._records():
             record.verify_metadata(data)
@@ -311,8 +345,8 @@ class LocalStore:
             metadata[run_id] = data
         return completed, metadata
 
-    def _completed_records(self, runs: Sequence[str | Path]) -> list[RunRecord]:
-        by_dir: dict[Path, RunRecord] = {}
+    def _completed_records(self, runs: Sequence[str | Path]) -> list[Run]:
+        by_dir: dict[Path, Run] = {}
         for item in runs:
             record = self.get(item)
             if record.directory.suffix == ".tmp":
@@ -320,8 +354,29 @@ class LocalStore:
             by_dir.setdefault(record.directory, record)
         return list(by_dir.values())
 
-    def _completed_ids(self, runs: Sequence[str | Path]) -> list[str]:
-        return [record.id for record in self._completed_records(runs)]
+    def _completed_ids(
+        self,
+        runs: Sequence[str | Path],
+        completed: Mapping[str, Run] | None = None,
+    ) -> list[str]:
+        if completed is None:
+            return [record.id for record in self._completed_records(runs)]
+        ids: list[str] = []
+        seen: set[str] = set()
+        for item in runs:
+            if isinstance(item, str) and item in completed:
+                run_id = item
+            else:
+                record = self.get(item)
+                if record.directory.suffix == ".tmp":
+                    raise ValueError(
+                        f"Unfinished run is not allowed: {record.directory}"
+                    )
+                run_id = record.id
+            if run_id not in seen:
+                seen.add(run_id)
+                ids.append(run_id)
+        return ids
 
     def select_runs(
         self,
@@ -330,7 +385,7 @@ class LocalStore:
         tags: Sequence[str] = (),
         lineage: bool = False,
         all_runs: bool = False,
-    ) -> list[RunRecord]:
+    ) -> list[Run]:
         """Select completed local runs for archiving, sorted oldest-first."""
         if all_runs and (runs or tags or lineage):
             raise ValueError("Cannot combine --all with run IDs, --tag, or --lineage")
@@ -342,7 +397,7 @@ class LocalStore:
         if all_runs:
             return [completed[run_id] for run_id in sorted(completed)]
         selected, _ = select_ids(
-            metadata, self._completed_ids(runs), tags, lineage=lineage
+            metadata, self._completed_ids(runs, completed), tags, lineage=lineage
         )
         return [completed[run_id] for run_id in sorted(selected)]
 
@@ -352,10 +407,10 @@ class LocalStore:
         *,
         tags: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
-        _, metadata = self._completed()
+        completed, metadata = self._completed()
         keep, _ = plan_prune(
             metadata,
-            self._completed_ids(runs),
+            self._completed_ids(runs, completed),
             tags,
             require_seeds=False,
         )
@@ -366,36 +421,72 @@ class LocalStore:
         runs: Sequence[str | Path] = (),
         *,
         tags: Sequence[str] = (),
-        unfinished: bool = False,
         dry_run: bool = False,
     ) -> dict[str, list[str]]:
         completed, metadata = self._completed()
-        keep, drop = plan_prune(metadata, self._completed_ids(runs), tags)
+        keep, drop = plan_prune(metadata, self._completed_ids(runs, completed), tags)
         drop_records = [completed[run_id] for run_id in drop]
-        if unfinished:
-            for record, data in self._records(unfinished=True):
-                try:
-                    with lock_run(record.directory):
-                        record.verify_metadata(data)
-                except BlockingIOError:
-                    continue
-                drop_records.append(record)
         removed = [record.directory.name for record in drop_records]
         if not dry_run:
             for record in drop_records:
                 record.remove()
         return {"keep": keep, "remove": removed}
 
+    def gc(self, *, dry_run: bool = False) -> list[str]:
+        """Remove inactive (unlocked) `.tmp` runs in scope, leaving completed runs intact."""
+        candidates = sorted(
+            (
+                path
+                for day in self._days()
+                for path in day.iterdir()
+                if path.name.endswith(".tmp")
+            ),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+        removed: list[str] = []
+        for path in candidates:
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode):
+                continue
+            checked = self._checked_directory(path)
+            try:
+                with lock_run(checked):
+                    if self._project is not None:
+                        try:
+                            data = Run(checked, self).metadata
+                        except OSError, TypeError, ValueError:
+                            continue
+                        if data.get("project") != self._project:
+                            continue
+                    removed.append(checked.name)
+                    if not dry_run:
+                        shutil.rmtree(checked)
+            except BlockingIOError, FileNotFoundError, NotADirectoryError:
+                continue
+            if not dry_run:
+                prune_empty(checked.parent, self.root)
+        return removed
+
 
 @dataclass
-class RunRecord:
-    """One local run's metadata and ordinary directory."""
+class Run:
+    """One local run record with its directory, manifest, and integrity helpers."""
 
     directory: Path
     store: LocalStore
 
     @property
+    def dir(self) -> Path:
+        """Absolute path to this run's directory."""
+        return self.directory
+
+    @property
     def metadata(self) -> dict[str, Any]:
+        """Return the parsed `run.yaml` manifest mapping."""
         path = self.directory / "run.yaml"
         if not path.is_file(follow_symlinks=False):
             raise ValueError(f"Expected a regular file: {path}")
@@ -403,6 +494,7 @@ class RunRecord:
 
     @property
     def id(self) -> str:
+        """Return the run ID (without any `.tmp` suffix)."""
         return self.directory.name.removesuffix(".tmp")
 
     def _require_completed(self) -> None:
@@ -420,6 +512,7 @@ class RunRecord:
         extras: Mapping[str, Any] | None = None,
         unset_extras: Sequence[str] = (),
     ) -> Path:
+        """Update mutable annotations (`name`, `description`, `tags`, `extras`) on a completed run."""
         self._require_completed()
         if description is not None and clear_description:
             raise ValueError("Cannot pass both description and clear_description")
@@ -451,7 +544,8 @@ class RunRecord:
             write_yaml(self.directory / "run.yaml", data)
         return self.directory
 
-    def add(self, source: Path, target: str) -> Path:
+    def add(self, source: Pathish, target: str) -> Path:
+        """Copy a report or asset file/directory into `assets/`, `reports/`, `README.md`, or `README.html`."""
         self._require_completed()
         logical = Path(target)
         is_mutable = (
@@ -461,22 +555,29 @@ class RunRecord:
             raise ValueError(
                 f"Execution files are fixed or target is invalid: {target}"
             )
-        source = source.resolve()
-        if not source.exists():
-            raise FileNotFoundError(source)
-        if target in {"README.md", "README.html"} and source.is_dir():
+        source_path = Path(source).resolve()
+        if not source_path.exists():
+            raise FileNotFoundError(source_path)
+        if target in {"README.md", "README.html"} and source_path.is_dir():
             raise ValueError(f"Report target must be a file, not a directory: {target}")
         destination = self.directory / logical
-        if destination.parent.resolve() != destination.parent:
-            raise ValueError(f"Report destination contains a symlink: {target}")
-        if source.is_dir() and (destination.is_file() or destination.is_symlink()):
-            raise ValueError(f"Cannot replace existing file with directory: {target}")
-        if not source.is_dir() and destination.is_dir():
-            raise ValueError(f"Cannot replace existing directory with file: {target}")
         with lock_run(self.directory):
-            return copy(source, destination)
+            if destination.parent.resolve() != destination.parent:
+                raise ValueError(f"Report destination contains a symlink: {target}")
+            if source_path.is_dir() and (
+                destination.is_file() or destination.is_symlink()
+            ):
+                raise ValueError(
+                    f"Cannot replace existing file with directory: {target}"
+                )
+            if not source_path.is_dir() and destination.is_dir():
+                raise ValueError(
+                    f"Cannot replace existing directory with file: {target}"
+                )
+            return copy(source_path, destination)
 
     def remove(self) -> None:
+        """Delete this local run directory and prune empty date partitions."""
         with lock_run(self.directory):
             self.verify_metadata()
             shutil.rmtree(self.directory)
@@ -558,3 +659,47 @@ class RunRecord:
             self._verify_source(meta.source.entry)
         self._verify_artifacts(meta.artifacts)
         return meta
+
+
+def _default_repo() -> Path:
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if main_file:
+        entry = Path(main_file).resolve()
+        if entry.parent.name == "src":
+            return _git.root(entry.parent)
+    cwd = Path.cwd()
+    try:
+        return _git.root(cwd)
+    except RuntimeError:
+        if main_file:
+            return _git.root(Path(main_file).resolve().parent)
+        raise
+
+
+def get_run(
+    run_id: Pathish,
+    *,
+    repo: Pathish | None = None,
+    project: str | None = None,
+) -> Run:
+    """Load an existing local [`Run`][liblaf.cherries.Run] by ID or directory path.
+
+    Args:
+        run_id: Run ID (with `.tmp` suffix for an unfinished run) or path to a
+            run directory in the local store.
+        repo: Optional Git checkout path. Defaults to the current working
+            directory's Git repository (falling back to the entry script's
+            repository when launched from outside the repo).
+        project: Optional project name restriction.
+
+    Returns:
+        Matching local [`Run`][liblaf.cherries.Run] with `.id`, `.dir`,
+        `.metadata`, and verification/annotation methods.
+
+    Raises:
+        FileNotFoundError: If no matching run exists.
+        ValueError: If the run ID is ambiguous or outside `project`.
+    """
+    root = Path(repo) if repo is not None else _default_repo()
+    target: str | Path = run_id if isinstance(run_id, str) else Path(run_id)
+    return LocalStore(root, project).get(target)

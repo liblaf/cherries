@@ -10,7 +10,9 @@ partition. See the [storage design](../../../design/cherries/storage.md).
 """
 
 from ._runtime import (
+    ActiveRun,
     BaseConfig,
+    active_run,
     end,
     get_step,
     input,  # noqa: A004
@@ -22,14 +24,19 @@ from ._runtime import (
     start,
     tmp,
 )
+from ._storage import Run, get_run
 from ._version import __commit_id__, __version__, __version_tuple__
 
 __all__ = [
+    "ActiveRun",
     "BaseConfig",
+    "Run",
     "__commit_id__",
     "__version__",
     "__version_tuple__",
+    "active_run",
     "end",
+    "get_run",
     "get_step",
     "input",
     "log_metric",

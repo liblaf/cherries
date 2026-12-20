@@ -27,23 +27,25 @@ An experiment can spend hours between reading its first input and
 writing its last output. Cherries saves the two at different times.
 
 When the script calls [`input`][liblaf.cherries.input] during a run,
-Cherries saves the file before returning its working path. An input
-declared earlier, for example in a configuration class, is ready to
-copy as soon as recording starts. In either case, the calculation
-still reads the working file. If another process replaces it between
-capture and reading, the saved bytes can differ from the ones the
-calculation saw.
+Cherries saves the file before returning its resolved path (which may live
+inside `<study>/data/` or at an external path). An input declared earlier at
+module scope is ready to copy as soon as recording starts. In either case, the
+calculation still reads the source path. If another process replaces it between
+capture and reading, the saved bytes can differ from the ones the calculation
+saw.
 
-An [`output`][liblaf.cherries.output] may still be empty when the script
-declares it. Cherries waits until the calculation finishes before
-copying it. A worker that keeps writing after `main` returns can leave
-both the saved output and the logs incomplete. A file that was already
-present and never rewritten can be saved again. A valid record alone
-can't tell you whether your calculation wrote the intended result.
+An [`output`][liblaf.cherries.output] must be called while a run is active.
+During a recorded run, it returns an isolated path inside
+`<run-dir>.tmp/outputs/` so concurrent runs never overwrite each other and
+stale files in `<study>/data/` are never collected by accident. When the
+calculation finishes cleanly, Cherries hashes those outputs and syncs them back
+to `<study>/data/` using reflinks where supported. A worker that keeps writing
+after `main` returns can still leave both the saved output and the logs
+incomplete.
 
 This distinction matters in [debug mode](../../reference/configuration.md#recording-mode). The
-script still reads and writes the study. It can replace the working
-CSV without creating a new run. Your earlier saved copies remain intact.
+script still reads inputs and writes outputs directly inside `<study>/data/`
+without creating a new run. Your earlier saved copies remain intact.
 
 ### What a `.tmp` directory means
 
@@ -54,7 +56,8 @@ run appears in the default listing.
 
 A missing input stops recording at capture time. A missing output prevents
 completion. If `main` raises, Cherries tries to save the traceback,
-available outputs, metrics and source before raising the exception again.
+available outputs and metrics before raising the exception again (source was
+already captured at startup).
 An abrupt termination can leave much less. This explains why [unfinished
 runs](../../how-to/review.md#inspect-an-unfinished-run) may have an end
 time and even a result file, yet never appear in `cherries list`.
@@ -85,9 +88,10 @@ the edit. That is why [reproduction](../../how-to/reproduce.md) starts
 at `B`. Even if the branch disappears, Git can supply the unchanged
 files as long as the repository still contains `B`.
 
-Recording checks Git before the calculation, then captures the final
-state. Editing a module while Python is running can therefore record
-code that differs from what Python loaded. The [source capture rules](../../reference/run-format.md#source-files)
+Recording captures the entry script and Git working tree at **startup**
+(`start()`), before `main` begins. Editing a module or switching branches while
+a long job is running therefore does not alter the source snapshot recorded for
+that run. The [source capture rules](../../reference/run-format.md#source-files)
 also explain which untracked files, large files and submodules can be
 recovered from a run.
 
@@ -130,4 +134,7 @@ the place of the last successful one.
 
 Restoring brings back the run directory. The Git base commit, dependency
 environment and working study are separate. This is why recovering a
-CSV and reproducing a calculation are different tasks.
+CSV and reproducing a calculation are different tasks. Because every Restic
+snapshot ID is content-addressed and immutable, Cherries also caches fetched
+`run.yaml` manifests locally under `$XDG_CACHE_HOME/cherries/restic/` while
+keeping Restic snapshots as the single source of truth.

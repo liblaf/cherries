@@ -5,22 +5,31 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ._io import load_yaml, lock_run, run_directory, validate_metadata
+from ._io import (
+    atomic_bytes,
+    is_valid_run_id,
+    load_yaml,
+    lock_run,
+    run_directory,
+    validate_metadata,
+)
 from ._storage import (
     LocalStore,
-    RunRecord,
+    Run,
     matches_filters,
     plan_prune,
     prune_empty,
@@ -41,6 +50,7 @@ _REPO_MISSING_EXIT = 10
 _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
+_DUMP_WORKERS = 8
 
 
 def _install_restore(staged: Path, destination: Path, *, replace: bool) -> None:
@@ -78,6 +88,15 @@ def _backup_id(output: bytes) -> str | None:
     raise RuntimeError("Restic backup did not return a summary")
 
 
+def _summary_int(summary: object, key: str) -> int | None:
+    if not isinstance(summary, dict):
+        return None
+    value = summary.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """One Restic snapshot corresponding to a Cherries run."""
@@ -87,10 +106,35 @@ class Snapshot:
     project: str
     run_id: str
     original: str | None
+    short_id: str = ""
+    files: int | None = None
+    size: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.short_id:
+            object.__setattr__(self, "short_id", self.snapshot_id[:8])
 
     @property
     def order(self) -> tuple[datetime, str]:
         return (self.time, self.snapshot_id)
+
+
+def _parse_snapshot(item: Mapping[str, Any]) -> Snapshot:
+    summary = item.get("summary")
+    snapshot_id: str = item["id"]
+    short_id = item.get("short_id")
+    return Snapshot(
+        snapshot_id=snapshot_id,
+        short_id=short_id
+        if isinstance(short_id, str) and short_id
+        else snapshot_id[:8],
+        time=datetime.fromisoformat(item["time"]),
+        project=_extract_tag(item["tags"], _PROJECT_PREFIX),
+        run_id=_extract_tag(item["tags"], _RUN_PREFIX),
+        original=item.get("original"),
+        files=_summary_int(summary, "total_files_processed"),
+        size=_summary_int(summary, "total_bytes_processed"),
+    )
 
 
 def _check_result(
@@ -130,20 +174,72 @@ class ResticStore:
 
     def _command(self, *args: str) -> list[str]:
         cmd = ["restic", "-r", self.repository]
-        if not any(os.environ.get(name) for name in _PASSWORD_ENV):
-            if self.password_file is None:
-                cmd.append("--insecure-no-password")
-            else:
-                cmd.extend(("--password-file", str(self.password_file)))
+        if self.password_file is not None and not any(
+            os.environ.get(name) for name in _PASSWORD_ENV
+        ):
+            cmd.extend(("--password-file", str(self.password_file)))
         return [*cmd, *args]
 
     def _run(
         self, *args: str, cwd: Path | None = None, check: bool = True
     ) -> subprocess.CompletedProcess[bytes]:
         result = subprocess.run(
-            self._command(*args), cwd=cwd, capture_output=True, check=False
+            self._command(*args),
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
         )
         return _check_result(result, args[0]) if check else result
+
+    def _cache_dir(self) -> Path:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".cache"
+        repo_key = hashlib.sha256(self.repository.encode("utf-8")).hexdigest()[:16]
+        return base / "cherries" / "restic" / repo_key
+
+    def _cache_path(self, snapshot_id: str) -> Path | None:
+        if not is_valid_run_id(snapshot_id):
+            return None
+        return self._cache_dir() / f"{snapshot_id}.yaml"
+
+    def _parse_yaml(
+        self, text: str, snap: Snapshot, source: str | Path
+    ) -> dict[str, Any]:
+        data = load_yaml(text, source)
+        meta = validate_metadata(data, expected_run_id=snap.run_id)
+        if meta.project != snap.project:
+            raise ValueError(
+                f"Snapshot project {meta.project!r} does not match tag {snap.project!r}"
+            )
+        return data
+
+    def _load_cached_yaml(self, snap: Snapshot) -> dict[str, Any] | None:
+        path = self._cache_path(snap.snapshot_id)
+        if path is None:
+            return None
+        try:
+            if not path.is_file(follow_symlinks=False):
+                return None
+            text = path.read_text(encoding="utf-8")
+            return self._parse_yaml(text, snap, path)
+        except OSError, TypeError, ValueError:
+            return None
+
+    def _cache_yaml(self, snapshot_id: str, raw: bytes) -> None:
+        path = self._cache_path(snapshot_id)
+        if path is None:
+            return
+        try:
+            atomic_bytes(path, raw)
+        except OSError:
+            return
+
+    def _evict_cache(self, snapshot_ids: Sequence[str]) -> None:
+        for snapshot_id in snapshot_ids:
+            path = self._cache_path(snapshot_id)
+            if path is not None:
+                path.unlink(missing_ok=True)
 
     def _raw_snapshots(
         self,
@@ -165,16 +261,7 @@ class ResticStore:
             self._run("init")
             return []
         _check_result(result, "snapshots")
-        return [
-            Snapshot(
-                item["id"],
-                datetime.fromisoformat(item["time"]),
-                _extract_tag(item["tags"], _PROJECT_PREFIX),
-                _extract_tag(item["tags"], _RUN_PREFIX),
-                item.get("original"),
-            )
-            for item in json.loads(result.stdout)
-        ]
+        return [_parse_snapshot(item) for item in json.loads(result.stdout)]
 
     def latest_snapshots(self, *, run_id: str | None = None) -> list[Snapshot]:
         """Return the newest snapshot per (project, run_id), newest run ID first."""
@@ -189,6 +276,14 @@ class ResticStore:
             reverse=True,
         )
 
+    def list_snapshots(self, *, limit: int = 20) -> list[Snapshot]:
+        """Return the newest archived snapshots without dumping `run.yaml`."""
+        if limit < 0:
+            raise ValueError("limit must be non-negative")
+        if limit == 0:
+            return []
+        return self.latest_snapshots()[:limit]
+
     def _resolve(self, run_id: str) -> Snapshot:
         matches = self.latest_snapshots(run_id=run_id)
         if not matches:
@@ -197,23 +292,47 @@ class ResticStore:
             raise ValueError(f"Ambiguous run ID: {run_id}")
         return matches[0]
 
-    def _read_yaml(self, snap: Snapshot) -> dict[str, Any]:
-        data = load_yaml(
-            self._run("dump", snap.snapshot_id, "/run.yaml").stdout.decode("utf-8"),
-            f"{snap.snapshot_id}:/run.yaml",
+    def _dump_yaml(self, snap: Snapshot) -> dict[str, Any]:
+        raw = self._run("dump", "--no-lock", snap.snapshot_id, "/run.yaml").stdout
+        data = self._parse_yaml(
+            raw.decode("utf-8"), snap, f"{snap.snapshot_id}:/run.yaml"
         )
-        meta = validate_metadata(data, expected_run_id=snap.run_id)
-        if meta.project != snap.project:
-            raise ValueError(
-                f"Snapshot project {meta.project!r} does not match tag {snap.project!r}"
-            )
+        self._cache_yaml(snap.snapshot_id, raw)
         return data
+
+    def _read_yaml(self, snap: Snapshot) -> dict[str, Any]:
+        cached = self._load_cached_yaml(snap)
+        if cached is not None:
+            return cached
+        return self._dump_yaml(snap)
+
+    def _read_manifests(self, snaps: Sequence[Snapshot]) -> dict[str, dict[str, Any]]:
+        results: dict[str, dict[str, Any]] = {}
+        misses: list[Snapshot] = []
+        for snap in snaps:
+            if snap.snapshot_id in results:
+                continue
+            cached = self._load_cached_yaml(snap)
+            if cached is not None:
+                results[snap.snapshot_id] = cached
+            else:
+                misses.append(snap)
+        if len(misses) == 1:
+            results[misses[0].snapshot_id] = self._dump_yaml(misses[0])
+        elif misses:
+            workers = min(_DUMP_WORKERS, len(misses))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for snap, data in zip(
+                    misses, pool.map(self._dump_yaml, misses), strict=True
+                ):
+                    results[snap.snapshot_id] = data
+        return results
 
     def show(self, run_id: str) -> dict[str, Any]:
         """Read run.yaml from the latest snapshot for a run ID."""
         return self._read_yaml(self._resolve(run_id))
 
-    def push(self, run: RunRecord) -> str:
+    def push(self, run: Run) -> str:
         """Archive a completed local run as one tagged Restic snapshot."""
         if run.directory.suffix == ".tmp":
             raise ValueError(f"Cannot push unfinished run: {run.directory}")
@@ -226,7 +345,12 @@ class ResticStore:
                 raise ValueError(
                     f"Run project {project!r} does not match {self.project!r}"
                 )
-            return self._backup(run.directory, project, _validate_tag("run", meta.id))
+            raw_yaml = (run.directory / "run.yaml").read_bytes()
+            snapshot_id = self._backup(
+                run.directory, project, _validate_tag("run", meta.id)
+            )
+            self._cache_yaml(snapshot_id, raw_yaml)
+            return snapshot_id
 
     def _backup(self, directory: Path, project: str, run_id: str) -> str:
         # Restic can create a partial snapshot and still exit with an error.
@@ -287,7 +411,7 @@ class ResticStore:
                 ) as temp_dir,
             ):
                 if existing is not None:
-                    current = RunRecord(existing, local).metadata
+                    current = Run(existing, local).metadata
                     if (
                         current["id"] != snap.run_id
                         or current["project"] != snap.project
@@ -297,7 +421,7 @@ class ResticStore:
                         )
                 staged = Path(temp_dir) / snap.run_id
                 self._run("restore", snap.snapshot_id, "--target", str(staged))
-                meta = RunRecord(staged, local).verify(check_path=False)
+                meta = Run(staged, local).verify(check_path=False)
                 if (
                     meta.project != snap.project
                     or meta.time.start != data["time"]["start"]
@@ -338,11 +462,16 @@ class ResticStore:
             ]
         metadata, latest, _ = self._all_metadata()
         selected, seeds = select_ids(metadata, list(runs), tags, lineage=lineage)
-        if lineage and not overwrite:
-            for run_id in selected - seeds:
+        if not overwrite:
+            for run_id in sorted(seeds):
                 existing = local.find(run_id)
                 if existing is not None:
-                    meta = RunRecord(existing, local).verify()
+                    raise FileExistsError(existing)
+        if lineage and not overwrite:
+            for run_id in sorted(selected - seeds):
+                existing = local.find(run_id)
+                if existing is not None:
+                    meta = Run(existing, local).verify()
                     if (
                         meta.project != latest[run_id].project
                         or meta.artifacts.model_dump() != metadata[run_id]["artifacts"]
@@ -373,13 +502,18 @@ class ResticStore:
             raise ValueError("limit must be non-negative")
         if limit == 0:
             return []
+        snaps = self.latest_snapshots()
         matches: list[dict[str, Any]] = []
-        for snap in self.latest_snapshots():
-            data = self._read_yaml(snap)
-            if matches_filters(data, tags=tags, params=params, search=search):
-                matches.append(data)
-                if len(matches) >= limit:
-                    break
+        batch_size = max(limit, _DUMP_WORKERS)
+        for offset in range(0, len(snaps), batch_size):
+            chunk = snaps[offset : offset + batch_size]
+            by_id = self._read_manifests(chunk)
+            for snap in chunk:
+                data = by_id[snap.snapshot_id]
+                if matches_filters(data, tags=tags, params=params, search=search):
+                    matches.append(data)
+                    if len(matches) >= limit:
+                        return matches
         return matches
 
     def _all_metadata(
@@ -395,7 +529,8 @@ class ResticStore:
             all_snaps.setdefault(snap.run_id, []).append(snap)
             if snap.run_id not in latest or snap.order > latest[snap.run_id].order:
                 latest[snap.run_id] = snap
-        metadata = {rid: self._read_yaml(snap) for rid, snap in latest.items()}
+        by_id = self._read_manifests(list(latest.values()))
+        metadata = {rid: by_id[snap.snapshot_id] for rid, snap in latest.items()}
         return metadata, latest, all_snaps
 
     def lineage(
@@ -410,16 +545,14 @@ class ResticStore:
         runs: Sequence[str] = (),
         *,
         tags: Sequence[str] = (),
-        unfinished: bool = False,
         dry_run: bool = False,
     ) -> dict[str, list[str]]:
-        if unfinished:
-            raise ValueError("--unfinished is only available for local runs")
         metadata, _, all_snaps = self._all_metadata()
         keep, drop = plan_prune(metadata, list(runs), tags)
         drop_snaps = [s.snapshot_id for rid in drop for s in all_snaps[rid]]
         if not dry_run and drop_snaps:
             self._run("forget", "--prune", *drop_snaps)
+            self._evict_cache(drop_snaps)
         return {"keep": keep, "remove": drop}
 
     def remove(self, run_id: str) -> None:
@@ -428,7 +561,9 @@ class ResticStore:
             raise FileNotFoundError(run_id)
         if len({snap.project for snap in snaps}) > 1:
             raise ValueError(f"Ambiguous run ID: {run_id}")
-        self._run("forget", *(snap.snapshot_id for snap in snaps))
+        snapshot_ids = [snap.snapshot_id for snap in snaps]
+        self._run("forget", *snapshot_ids)
+        self._evict_cache(snapshot_ids)
 
     def gc(self, *, dry_run: bool = False) -> str:
         """Keep the latest snapshot per run and prune unreferenced Restic packs."""

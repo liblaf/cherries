@@ -26,6 +26,7 @@ def git(repo: Path, *args: str) -> str:
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("DEBUG", raising=False)
     monkeypatch.delenv("CHERRIES_REMOTE", raising=False)
+    monkeypatch.setenv("RESTIC_PASSWORD", "test-password")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -54,14 +55,18 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def execute(
-    repo: Path, body: str, *, check: bool = True
+    repo: Path,
+    body: str,
+    *,
+    args: tuple[str, ...] | list[str] = (),
+    check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     entry = repo / "exp/2026/11/15/example/src/10-run.py"
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text(body)
     source = Path(__file__).resolve().parents[1] / "src"
     return subprocess.run(
-        [sys.executable, str(entry)],
+        [sys.executable, str(entry), *args],
         cwd=repo.parent,
         capture_output=True,
         text=True,

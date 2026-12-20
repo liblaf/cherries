@@ -36,8 +36,14 @@ cherries --project PROJECT prune RUN_ID --tag reviewed --dry-run
 ```
 
 Omitting `--project` locally puts **every project in the shared store**
-in scope. Adding `--unfinished` also puts inactive `.tmp` runs in the
-removal list. An active run holds a lock and is skipped.
+in scope. Local `prune` leaves `.tmp` records untouched. To clean inactive
+`.tmp` runs without deleting completed runs, run local `gc`:
+
+```bash
+cherries --project PROJECT gc --dry-run
+```
+
+An active run holds a lock and is skipped.
 
 ## Preview archive cleanup
 
@@ -60,10 +66,10 @@ under `remove`. If you only want to discard old revisions of the same
 runs, preview garbage collection separately.
 
 ```bash
-cherries --project PROJECT gc --dry-run
+cherries --project PROJECT --remote gc --dry-run
 ```
 
-`gc` keeps the newest published revision of each run in scope. Its space
+`--remote gc` keeps the newest published revision of each run in scope. Its space
 reclamation step covers the entire Restic repository. The preview does
 not apply the proposed removals, so the space estimate can change after
 snapshots are forgotten. See the [cleanup commands](../design/cherries/cli.md#cleanup)

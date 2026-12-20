@@ -134,7 +134,7 @@ def test_clean_repo_produces_empty_patch(tmp_path: Path) -> None:
     assert captured == _git.SourceCapture(base=head, head=head, patch=b"")
 
 
-def test_preflight_and_capture_leave_index_and_object_store_untouched(
+def test_capture_leaves_index_and_object_store_untouched(
     tmp_path: Path,
 ) -> None:
     repo = init(tmp_path / "repo")
@@ -148,8 +148,6 @@ def test_preflight_and_capture_leave_index_and_object_store_untouched(
     os.utime(script, (1_700_000_000, 1_700_000_000))
     (repo / "extra[1].py").write_text("value = 17\n")
 
-    _git.preflight(repo)
-    assert (repo / ".git/index").read_bytes() == index
     captured = _git.capture(repo)
     assert b"extra[1].py" in captured.patch
     assert (repo / ".git/index").read_bytes() == index
@@ -420,7 +418,6 @@ def test_base_commit_requires_origin_head_and_works_in_detached_worktree(
     feat = commit(work, "feat")
 
     # origin/HEAD (origin/trunk) is used even when origin/main and local main exist.
-    _git.preflight(work)
     assert _git.capture(work).base == root
     assert _git.project(work) == "phace"
 
@@ -441,8 +438,6 @@ def test_base_commit_requires_origin_head_and_works_in_detached_worktree(
     # Without origin/HEAD, fail fast even when origin/main and local main exist.
     git(work, "remote", "set-head", "origin", "--delete")
     with pytest.raises(RuntimeError, match="refs/remotes/origin/HEAD"):
-        _git.preflight(work)
-    with pytest.raises(RuntimeError, match="refs/remotes/origin/HEAD"):
         _git.capture(work)
 
     # Restore origin/HEAD and verify an orphan branch with no common ancestor fails fast.
@@ -450,8 +445,6 @@ def test_base_commit_requires_origin_head_and_works_in_detached_worktree(
     git(work, "checkout", "--orphan", "orphan")
     (work / "orphan.py").write_text("standalone\n")
     commit(work, "orphan")
-    with pytest.raises(RuntimeError, match="no common ancestor"):
-        _git.preflight(work)
     with pytest.raises(RuntimeError, match="no common ancestor"):
         _git.capture(work)
 
@@ -593,3 +586,53 @@ def test_staged_submodule_missing_git_dir_is_rejected(tmp_path: Path) -> None:
     (repo / "deps/child/.git").unlink()
     with pytest.raises(RuntimeError, match=r"Dirty submodule.*deps/child"):
         _git.capture(repo)
+
+
+def test_main_root_handles_submodules_and_separate_git_dir(tmp_path: Path) -> None:
+    child = init(tmp_path / "child")
+    (child / "lib.py").write_text("v1\n")
+    commit(child, "v1")
+
+    parent = init(tmp_path / "parent")
+    (parent / "main.py").write_text("v1\n")
+    commit(parent, "init")
+    git(parent, "submodule", "add", str(child), "deps/child")
+    commit(parent, "add submodule", sync_origin=True)
+
+    sub = parent / "deps/child"
+    assert _git.main_root(sub) == sub.resolve()
+    worktree = tmp_path / "sub-wt"
+    git(sub, "worktree", "add", "--detach", str(worktree), "HEAD")
+    assert _git.main_root(worktree) == sub.resolve()
+    git(sub, "worktree", "remove", "--force", str(worktree))
+
+    sep = tmp_path / "separate-wt"
+    git(
+        tmp_path,
+        "init",
+        "--separate-git-dir",
+        str(tmp_path / "separate.git"),
+        str(sep),
+    )
+    assert _git.main_root(sep) == sep.resolve()
+
+
+def test_replacing_tracked_directory_with_clean_submodule_succeeds(
+    tmp_path: Path,
+) -> None:
+    child = init(tmp_path / "child")
+    (child / "lib.py").write_text("v1\n")
+    child_head = commit(child, "v1")
+
+    repo = init(tmp_path / "repo")
+    (repo / "pkg/old.py").parent.mkdir()
+    (repo / "pkg/old.py").write_text("old = 1\n")
+    head = commit(repo, "init", sync_origin=True)
+
+    git(repo, "rm", "-r", "pkg")
+    git(repo, "submodule", "add", str(child), "pkg")
+
+    captured = _git.capture(repo)
+    assert captured.base == head
+    assert captured.head == head
+    assert f"+Subproject commit {child_head}".encode() in captured.patch

@@ -1,9 +1,9 @@
 # Configuration
 
 Recording and local queries work without an archive. Cherries reads
-Restic settings only for `push`, `pull`, `gc` and commands that select
+Restic settings only for `push`, `pull` and commands that select
 `--remote`. Configuring a default archive leaves `list`, `show`, `lineage`,
-`prune` and `remove` local by default.
+`prune`, `remove` and `gc` local by default.
 
 ## Repository selection
 
@@ -80,7 +80,7 @@ lookup when Cherries reaches that file.
 | --- | --- | --- |
 | 1 | Any of `RESTIC_PASSWORD_FILE`, `RESTIC_PASSWORD_COMMAND` or `RESTIC_PASSWORD` is nonempty | Restic handles the credentials. Set one variable at a time. |
 | 2 | The user file supplied the repository and specifies `password-file` | Cherries passes the resolved path with `--password-file`. An unreadable file fails the command. |
-| 3 | No password source | Cherries passes `--insecure-no-password`. **A first push can create an archive with an empty password.** |
+| 3 | No password source | Cherries passes no password flag and closes stdin; Restic fails fast instead of creating an unprotected archive. |
 
 An explicit repository override skips the user password file even when
 the repository string matches the user setting exactly.
@@ -100,6 +100,11 @@ including `/run.yaml`. Cherries runs `restic backup .` from that directory.
 Experiment tags such as `reviewed` live in `run.yaml`. Cherries publishes
 a snapshot only after a successful backup. See [how Restic identifies
 a run](../design/cherries/storage.md#how-restic-identifies-a-run).
+
+Because Restic snapshot IDs are content-addressed and immutable, Cherries
+caches fetched `run.yaml` files under `$XDG_CACHE_HOME/cherries/restic/`
+(default `~/.cache/cherries/restic/`) and fetches cache misses concurrently
+with `restic dump --no-lock`. Deleting the cache directory is always safe.
 
 ## Recording mode
 

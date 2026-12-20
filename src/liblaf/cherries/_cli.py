@@ -9,7 +9,9 @@ import math
 import os
 import sys
 import tomllib
+import uuid
 from collections.abc import Sequence
+from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -129,11 +131,6 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
             )
         if cmd == "prune":
             node.add_argument(
-                "--unfinished",
-                action="store_true",
-                help="Also remove inactive local .tmp records",
-            )
-            node.add_argument(
                 "--dry-run",
                 action="store_true",
                 help="Preview which runs to keep and remove",
@@ -152,18 +149,16 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
                 help="Replace existing copies after verifying restored files",
             )
 
-    gc = sub.add_parser("gc", help="Keep the latest snapshot per run and reclaim space")
+    gc = sub.add_parser(
+        "gc",
+        help="Remove inactive local .tmp runs, or compact Restic snapshots with --remote",
+    )
     gc.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview cleanup without modifying Restic",
+        help="Preview cleanup without modifying runs or Restic",
     )
     return parser, frozenset(sub.choices)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the record-management command line."""
-    return _build_parser()[0]
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -303,6 +298,39 @@ def _print_json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
 
 
+def _uuid7_timestamp(run_id: str) -> str:
+    try:
+        parsed = uuid.UUID(run_id)
+    except ValueError:
+        return ""
+    if parsed.version != 7:
+        return ""
+    ms = parsed.int >> 80
+    try:
+        return (
+            datetime.fromtimestamp(ms / 1000).astimezone().isoformat(timespec="seconds")
+        )
+    except ValueError, OverflowError, OSError:
+        return ""
+
+
+def _print_snapshots(snapshots: Sequence[_restic.Snapshot]) -> None:
+    for snap in snapshots:
+        created = _uuid7_timestamp(snap.run_id)
+        archived = snap.time.isoformat(timespec="seconds")
+        files = "" if snap.files is None else str(snap.files)
+        size = "" if snap.size is None else str(snap.size)
+        print(
+            f"{_tsv_cell(snap.run_id)}\t"
+            f"{_tsv_cell(created)}\t"
+            f"{_tsv_cell(snap.project)}\t"
+            f"{_tsv_cell(snap.short_id)}\t"
+            f"{_tsv_cell(archived)}\t"
+            f"{files}\t"
+            f"{size}"
+        )
+
+
 def _print_runs(
     records: Sequence[dict[str, Any]], *, as_json: bool, unfinished: bool = False
 ) -> None:
@@ -353,8 +381,18 @@ def _print_yaml(value: dict[str, Any]) -> None:
 
 
 def _run_store_command(args: argparse.Namespace) -> None:
-    store = _remote(args) if args.remote is not None else _local(args)
     if args.command == "list":
+        if (
+            args.remote is not None
+            and not args.tag
+            and not args.param
+            and args.search is None
+            and not args.json
+            and not args.unfinished
+        ):
+            _print_snapshots(_remote(args).list_snapshots(limit=args.limit))
+            return
+        store = _remote(args) if args.remote is not None else _local(args)
         _print_runs(
             store.list_metadata(
                 tags=args.tag,
@@ -366,7 +404,17 @@ def _run_store_command(args: argparse.Namespace) -> None:
             as_json=args.json,
             unfinished=args.unfinished,
         )
-    elif args.command == "show":
+        return
+    if args.command == "gc":
+        if args.remote is not None:
+            if output := _remote(args).gc(dry_run=args.dry_run):
+                print(output, end="")
+        else:
+            for removed in _local(args).gc(dry_run=args.dry_run):
+                print(removed)
+        return
+    store = _remote(args) if args.remote is not None else _local(args)
+    if args.command == "show":
         data = store.show(args.run)
         _print_json(data) if args.json else _print_yaml(data)
     elif args.command == "lineage":
@@ -375,7 +423,6 @@ def _run_store_command(args: argparse.Namespace) -> None:
         plan = store.prune(
             args.runs,
             tags=args.tag,
-            unfinished=args.unfinished,
             dry_run=args.dry_run,
         )
         _print_json(plan) if args.json else _print_yaml(plan)
@@ -411,12 +458,10 @@ def _transfer(args: argparse.Namespace) -> None:
 def _execute(args: argparse.Namespace) -> None:
     if args.command in {"path", "verify", "edit", "add"}:
         _run_local_only(args)
-    elif args.command in {"list", "show", "lineage", "prune", "remove"}:
+    elif args.command in {"list", "show", "lineage", "prune", "remove", "gc"}:
         _run_store_command(args)
     elif args.command in {"push", "pull"}:
         _transfer(args)
-    elif args.command == "gc" and (output := _remote(args).gc(dry_run=args.dry_run)):
-        print(output, end="")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

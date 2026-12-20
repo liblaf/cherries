@@ -23,11 +23,11 @@ produce a nonzero exit status.
 
 | Commands | Store | Default scope without `--project` |
 | --- | --- | --- |
-| `list`, `show`, `lineage`, `prune`, `remove` | Local by default | All projects in the shared store |
-| The same commands with `--remote` | Archive | Project inferred from Git `origin` |
+| `list`, `show`, `lineage`, `prune`, `remove`, `gc` | Local by default | All projects in the shared store |
+| `list`, `show`, `lineage`, `prune`, `remove` with `--remote` | Archive | Project inferred from Git `origin` |
+| `gc` with `--remote` | Archive | All Cherries projects in the archive |
 | `path`, `verify`, `edit`, `add` | Local only | All projects in the shared store |
 | `push`, `pull` | Between local store and archive | Project inferred from Git `origin` |
-| `gc` | Archive only | All Cherries projects in the archive |
 
 The inferred project is the last path component of the Git origin URL
 with a trailing `.git` removed. Restic project names cannot contain
@@ -47,8 +47,15 @@ cherries list [--tag TAG]... [--param KEY=JSON]... [--search TEXT]
 ```
 
 Returns up to 20 completed runs by default in descending run ID order.
-Each row contains the ID, name and description separated by tabs. All
-filters must match.
+For local runs (or `--remote list` with manifest filters or `--json`), each
+text row contains the ID, name and description separated by tabs. All filters
+must match.
+
+For `--remote list` with no `--tag`, `--param`, `--search` or `--json`, Cherries
+uses a single `restic snapshots --json` query without dumping `run.yaml` and
+prints tab-separated columns: run ID, creation timestamp decoded from UUIDv7
+(when applicable), project, short snapshot ID, archive time, file count and
+total bytes.
 
 | Option | Effect |
 | --- | --- |
@@ -101,7 +108,7 @@ See [Add a report](../../how-to/report.md) for examples.
 
 ```text title="Command syntax"
 cherries lineage [RUN ...] [--tag TAG]... [--json]
-cherries prune [RUN ...] [--tag TAG]... [--unfinished] [--dry-run] [--json]
+cherries prune [RUN ...] [--tag TAG]... [--dry-run] [--json]
 ```
 
 At least one run or tag is required. Selection combines explicit runs
@@ -111,17 +118,17 @@ each run with both tags and the dependencies of the combined set.
 
 `lineage` follows [matching inputs](storage.md#how-lineage-works)
 transitively. Output includes the selected runs and all upstream matches
-in the same format as `list`, without its default limit.
+in the 3-column manifest format (`id`, `name`, `description`) without a limit.
 
 `prune` keeps that set and **removes every other completed run in scope**.
 It rejects an empty selection. Output is a mapping of `keep` and `remove`
 lists in YAML or, with `--json`, JSON. [`--dry-run`](../../how-to/cleanup.md)
 prints the plan without deletion.
 
-- Local `--unfinished` adds inactive `.tmp` records to the removal list.
-  Locked active runs are skipped.
+- Local `prune` leaves `.tmp` directories untouched; use `cherries gc` to
+  clean inactive local `.tmp` records.
 - Remote pruning forgets all published revisions of dropped runs and
-  prunes unreferenced Restic data. `--unfinished` is invalid remotely.
+  prunes unreferenced Restic data.
 
 ## Restic archive and restore
 
@@ -170,17 +177,20 @@ batch leaves successful transfers in place.
 ```text title="Command syntax"
 cherries remove RUN
 cherries gc [--dry-run]
+cherries --remote [REPOSITORY] gc [--dry-run]
 ```
 
 | Command | What it removes | What remains |
 | --- | --- | --- |
 | `remove RUN` | One local record and empty date directories | Archive copies |
 | `--remote remove RUN` | All published snapshots of that run | Local copies and any unreferenced data until pruning |
-| `prune RUN` | Other runs outside the selected dependency set, in the chosen store and scope | The run and its upstream dependencies |
-| `gc` | Older published revisions of each archived run in scope and unreferenced Restic data | Latest published revision of each run |
+| `prune RUN` | Other completed runs outside the selected dependency set, in the chosen store and scope | The run, its upstream dependencies, and any local `.tmp` runs |
+| `gc` | Inactive (unlocked) local `.tmp` records and empty date directories | All completed runs and active locked `.tmp` runs |
+| `--remote gc` | Older published revisions of each archived run in scope and unreferenced Restic data | Latest published revision of each run |
 
-`remove` has no preview or dependency check. `gc --dry-run` previews
-Restic operations. `--project` narrows snapshot selection, but Restic
+`remove` has no preview or dependency check. Local `gc --dry-run` prints the
+inactive `.tmp` directories that would be removed. Remote `--remote gc --dry-run`
+previews Restic operations; `--project` narrows snapshot selection, while Restic
 reclaims unreferenced space across the entire repository. Cherries
 ignores unpublished `cherries-incomplete` snapshots.
 See [Preview archive cleanup](../../how-to/cleanup.md#preview-archive-cleanup).

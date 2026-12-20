@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -281,23 +282,61 @@ def test_lineage_and_prune_cli_routing(
 
     assert _cli.main(["prune", "--tag", "selected", "--dry-run", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"keep": [kept.id], "remove": ["old"]}
-    stores.local.prune.assert_called_once_with(
-        [], tags=["selected"], unfinished=False, dry_run=True
-    )
+    stores.local.prune.assert_called_once_with([], tags=["selected"], dry_run=True)
+    with pytest.raises(SystemExit):
+        _cli.main(["prune", "--unfinished"])
 
 
-def test_remote_gc_requires_remote_and_skips_local_repo(
+def test_gc_defaults_to_local_and_uses_remote_flag_for_restic(
     stores: SimpleNamespace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _cli.main(["gc"]) != 0
+    stores.local.gc.return_value = ["abandoned.tmp"]
+    assert _cli.main(["gc", "--dry-run"]) == 0
+    stores.local.gc.assert_called_once_with(dry_run=True)
+    stores.remote_class.assert_not_called()
+    assert capsys.readouterr().out == "abandoned.tmp\n"
+
+    assert _cli.main(["--remote", "gc"]) != 0
     assert "No remote configured" in capsys.readouterr().err
 
+    stores.local_class.reset_mock()
     stores.remote.gc.return_value = "pruned\n"
     assert _cli.main(["--remote", str(tmp_path), "gc", "--dry-run"]) == 0
     stores.local_class.assert_not_called()
     stores.remote_class.assert_called_once_with(str(tmp_path), None, password_file=None)
     stores.remote.gc.assert_called_once_with(dry_run=True)
     assert capsys.readouterr().out == "pruned\n"
+
+
+def test_remote_list_uses_minimal_snapshot_query_without_filters(
+    stores: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap = _restic.Snapshot(
+        snapshot_id="abcdef0123456789",
+        short_id="abcdef01",
+        time=datetime(2026, 12, 20, 8, 0, 0, tzinfo=UTC),
+        project="study",
+        run_id="01a287f1-db39-76d1-9db7-c05b5255e46c",
+        original=None,
+        files=12,
+        size=4096,
+    )
+    stores.remote.list_snapshots.return_value = [snap]
+    assert (
+        _cli.main(["--remote", "sftp:nas:/archive", "--project", "study", "list"]) == 0
+    )
+    stores.remote.list_snapshots.assert_called_once_with(limit=20)
+    stores.remote.list_metadata.assert_not_called()
+    fields = capsys.readouterr().out.rstrip("\n").split("\t")
+    assert fields[0] == snap.run_id
+    assert fields[1].startswith("2026-")
+    assert fields[2:] == [
+        "study",
+        "abcdef01",
+        "2026-12-20T08:00:00+00:00",
+        "12",
+        "4096",
+    ]
 
 
 def test_user_config_outside_git_without_xdg_config_home(
@@ -312,7 +351,7 @@ def test_user_config_outside_git_without_xdg_config_home(
     config.write_text(
         '[restic]\nremote = "sftp:nas:/archive"\npassword-file = "~/keys/archive"\n'
     )
-    stores.remote.list_metadata.return_value = []
+    stores.remote.list_snapshots.return_value = []
     args = ["--project", "study", "--remote", "list"]
     assert _cli.main(args) == 0
     stores.remote_class.assert_called_with(
@@ -372,13 +411,14 @@ def test_remote_config_precedence_and_local_default_safety(
         '[restic]\nremote = "sftp:user:/archive"\npassword-file = "archive.key"\n'
     )
     stores.local.list_metadata.return_value = []
+    stores.remote.list_snapshots.return_value = []
     stores.remote.list_metadata.return_value = []
     stores.remote.gc.return_value = ""
 
     # list still defaults to local even when user config sets remote.
     assert _cli.main(["--repo", str(repo), "list"]) == 0
     stores.local.list_metadata.assert_called_once()
-    stores.remote.list_metadata.assert_not_called()
+    stores.remote.list_snapshots.assert_not_called()
 
     # Bare --remote uses user config.
     assert _cli.main(["--repo", str(repo), "--remote", "list"]) == 0
@@ -394,9 +434,9 @@ def test_remote_config_precedence_and_local_default_safety(
         "sftp:repo:/archive", "study", password_file=None
     )
 
-    # CHERRIES_REMOTE overrides cherries.toml; gc uses it automatically.
+    # CHERRIES_REMOTE overrides cherries.toml; --remote gc uses it automatically.
     monkeypatch.setenv("CHERRIES_REMOTE", "sftp:env:/archive")
-    assert _cli.main(["gc"]) == 0
+    assert _cli.main(["--remote", "gc"]) == 0
     stores.remote_class.assert_called_with(
         "sftp:env:/archive", None, password_file=None
     )
@@ -415,7 +455,7 @@ def test_remote_config_precedence_and_local_default_safety(
     subdir = repo / "exp/2026/11/15/example"
     subdir.mkdir(parents=True)
     monkeypatch.chdir(subdir)
-    assert _cli.main(["gc"]) == 0
+    assert _cli.main(["--remote", "gc"]) == 0
     stores.remote_class.assert_called_with(
         str((repo.parent / "shared-archive").resolve()), None, password_file=None
     )
@@ -426,7 +466,7 @@ def test_remote_config_precedence_and_local_default_safety(
 
     # Unknown config keys, invalid remote values, and empty CHERRIES_REMOTE fail fast.
     monkeypatch.setenv("CHERRIES_REMOTE", "   ")
-    assert _cli.main(["gc"]) != 0
+    assert _cli.main(["--remote", "gc"]) != 0
     assert "CHERRIES_REMOTE" in capsys.readouterr().err
     monkeypatch.delenv("CHERRIES_REMOTE")
     (repo / "cherries.toml").write_text('remote = "sftp:repo:/archive"\n')
@@ -546,6 +586,13 @@ def test_real_cli_local_to_restic_flow(
     assert json.loads(capsys.readouterr().out) == []
 
     remote_args = ["--repo", str(repo), "--remote", "--project", "experiment"]
+    assert _cli.main([*remote_args, "list"]) == 0
+    summary_cols = capsys.readouterr().out.rstrip("\n").split("\t")
+    assert summary_cols[0] == run_id
+    assert summary_cols[2] == "experiment"
+    assert int(summary_cols[5]) > 0
+    assert int(summary_cols[6]) > 0
+
     assert _cli.main([*remote_args, "list", "--search", "Mesh passed", "--json"]) == 0
     [listed] = json.loads(capsys.readouterr().out)
     assert listed["name"] == "checked mesh"
@@ -553,8 +600,22 @@ def test_real_cli_local_to_restic_flow(
     assert _cli.main([*remote_args, "show", run_id, "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == listed
 
+    abandoned = make_run(_storage.LocalStore(repo), "abandoned", unfinished=True)
+    assert _cli.main([*local, "gc", "--dry-run"]) == 0
+    assert capsys.readouterr().out.strip() == abandoned.name
+    assert abandoned.exists()
+    assert _cli.main([*local, "gc"]) == 0
+    assert capsys.readouterr().out.strip() == abandoned.name
+    assert not abandoned.exists()
+
     assert _cli.main([*local, "remove", run_id]) == 0
     assert not saved.exists()
     assert _cli.main([*local, "pull", run_id]) == 0
     assert capsys.readouterr().out.strip() == str(saved)
     assert (saved / "outputs/result.txt").read_text() == "shared contents"
+
+
+def test_uuid7_timestamp_handles_overflow_and_non_uuid7() -> None:
+    assert _cli._uuid7_timestamp("ffffffff-ffff-7fff-8fff-ffffffffffff") == ""  # noqa: SLF001
+    assert _cli._uuid7_timestamp("not-a-uuid") == ""  # noqa: SLF001
+    assert _cli._uuid7_timestamp("550e8400-e29b-41d4-a716-446655440000") == ""  # noqa: SLF001

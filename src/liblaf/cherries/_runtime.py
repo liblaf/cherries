@@ -1,11 +1,12 @@
 # Copyright (c) 2026 liblaf
 # ruff: noqa: EM101, EM102, TRY003
-"""Capture experiment inputs before use and outputs when execution finishes."""
+"""Capture source and inputs at start, isolate outputs, and sync on finish."""
 
 from __future__ import annotations
 
 import ctypes
 import fcntl
+import functools
 import inspect
 import json
 import logging
@@ -26,48 +27,54 @@ from contextlib import (
 )
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, TextIO, cast, get_type_hints
+from types import TracebackType
+from typing import Any, BinaryIO, Self, TextIO, cast, get_type_hints
 
 import liblaf.logging as liblaf_logging
 import polars as pl
 from pydantic import BaseModel
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import _git
 from ._io import (
-    ARTIFACT_ROLES,
+    METRIC_SCHEMA,
+    Pathish,
     atomic_bytes,
-    copy,
-    copy_artifact,
+    copy_input,
     dump_yaml,
     empty_artifacts,
+    index_outputs,
+    is_valid_relpath,
     lock_run,
     now,
     run_directory,
+    sync_outputs,
     validate_metadata,
     write_yaml,
 )
 from ._version import __version__
 
-type Pathish = str | os.PathLike[str]
-METRIC_SCHEMA = {
-    "key": pl.String,
-    "value": pl.Float64,
-    "step": pl.Int64,
-    "timestamp_ms": pl.Int64,
-}
 _logger = logging.getLogger("liblaf.cherries")
 _entry: Path | None = None
-_declarations: dict[str, set[Path]] = {role: set() for role in ARTIFACT_ROLES}
+_input_declarations: list[tuple[Path, str]] = []
 _active: _Run | _DebugRun | None = None
+_active_handle: ActiveRun | None = None
 
 
-class BaseConfig(BaseModel):
+class BaseConfig(BaseSettings):
     """Base model for experiment parameters serialized into `run.yaml`.
 
     Subclass `BaseConfig` in an experiment script and annotate the first
     parameter of `main` with that subclass so [`run`][liblaf.cherries.run]
-    instantiates it and records `model_dump(mode="json")` under `params`.
+    parses CLI arguments into it (when no explicit `config` is passed) and
+    records `model_dump(mode="json")` under `params`.
     """
+
+    model_config = SettingsConfigDict(
+        cli_kebab_case=True,
+        cli_implicit_flags="dual",
+        cli_parse_args=False,
+    )
 
 
 def _check_int(name: str, value: int) -> None:
@@ -88,8 +95,7 @@ def _script() -> Path:
             f"Experiment script must reside in a 'src/' directory: {entry}"
         )
     if _entry != entry:
-        for paths in _declarations.values():
-            paths.clear()
+        _input_declarations.clear()
         _entry = entry
     return entry
 
@@ -102,56 +108,99 @@ def _resolve_under(subdir: str, path: Pathish) -> Path:
     return result
 
 
-def _path(role: str, path: Pathish) -> Path:
-    result = _resolve_under("data", path)
-    if _active is None:
-        _declarations[role].add(result)
-    elif isinstance(_active, _Run) and result not in _active.paths[role]:
-        if role == "inputs":
-            _collect_role(_active, role, {result})
-        _active.paths[role].add(result)
-    if role == "outputs":
-        result.parent.mkdir(parents=True, exist_ok=True)
-    return result
+def _resolve_input(path: Pathish, name: str | None) -> tuple[Path, str]:
+    data_root = (_script().parent.parent / "data").resolve()
+    raw = Path(path)
+    candidate = raw if raw.is_absolute() else data_root / raw
+    lexical = Path(os.path.normpath(candidate))
+    resolved = candidate.resolve()
+    if data_root in {lexical, resolved}:
+        raise ValueError(f"Path must not be {data_root} itself: {path}")
+    if name is not None:
+        if not is_valid_relpath(name):
+            raise ValueError(f"Invalid input name: {name}")
+        logical = name
+    elif lexical.is_relative_to(data_root):
+        logical = lexical.relative_to(data_root).as_posix()
+    elif resolved.is_relative_to(data_root):
+        logical = resolved.relative_to(data_root).as_posix()
+    else:
+        logical = resolved.name
+        if not is_valid_relpath(logical):
+            raise ValueError(f"Cannot infer input name for {resolved}; pass name=")
+    return resolved, logical
 
 
-def input(path: Pathish) -> Path:  # noqa: A001
-    """Resolve a working input inside `<study>/data` and save it before use.
+def input(path: Pathish, *, name: str | None = None) -> Path:  # noqa: A001
+    """Resolve an input file or directory and save a copy before use.
 
-    A declaration at module scope is captured at the start of each recorded
-    run. During a run, the first call saves the input before returning its
-    working path. Keep that file or directory unchanged throughout the run.
+    Relative paths resolve under `<study>/data`; absolute paths (or relative
+    paths leaving `<study>/data`) may point anywhere on disk. A declaration at
+    module scope is captured when recording starts. During a run, the first
+    call saves the input before returning its resolved path. Keep that file or
+    directory unchanged throughout the run.
 
     Args:
-        path: Path relative to `<study>/data` (or an absolute path inside it).
+        path: Path relative to `<study>/data`, or an absolute path anywhere.
+        name: Optional relative POSIX path stored under `<run>/inputs/`.
+            Defaults to the path relative to `<study>/data` when inside it, or
+            to the resolved basename for external paths.
 
     Returns:
-        Absolute resolved path inside `<study>/data`.
+        Absolute resolved path to read from.
 
     Raises:
         FileNotFoundError: If the input is missing when Cherries captures it.
-        ValueError: If `path` resolves to `<study>/data` itself or escapes it.
+        ValueError: If `path` resolves to `<study>/data` itself, `name` is
+            invalid, or two different inputs map to the same archive path.
     """
-    return _path("inputs", path)
+    resolved, logical = _resolve_input(path, name)
+    if _active is None:
+        item = (resolved, logical)
+        if item not in _input_declarations:
+            _input_declarations.append(item)
+    elif isinstance(_active, _Run):
+        item = (resolved, logical)
+        if item not in _active.inputs:
+            _collect_inputs(_active, [item])
+            _active.inputs.add(item)
+    return resolved
 
 
 def output(path: Pathish) -> Path:
-    """Resolve an output path inside `<study>/data`, creating parent directories.
+    """Resolve an isolated output path for the active run.
 
-    Each recorded run saves the final contents of its outputs at the end.
-    Use a path separate from the inputs. Declarations at module scope apply
-    to each run, and declarations inside the experiment apply only to that run.
+    Must be called while a Cherries run is active (after [`start`][liblaf.cherries.start]
+    or inside `main` passed to [`run`][liblaf.cherries.run]). In normal mode,
+    returns `<run-dir>.tmp/outputs/<path>` so concurrent runs never overwrite
+    each other; on successful completion, Cherries hashes the outputs and
+    syncs them back to `<study>/data/<path>` using reflinks where supported.
+    Under `DEBUG=1`, writes directly inside `<study>/data/`.
 
     Args:
-        path: Path relative to `<study>/data` (or an absolute path inside it).
+        path: Path relative to outputs (or an absolute path inside the active
+            outputs directory).
 
     Returns:
-        Absolute resolved path inside `<study>/data`.
+        Absolute resolved output path with parent directories created.
 
     Raises:
-        ValueError: If `path` resolves to `<study>/data` itself or escapes it.
+        RuntimeError: If no run is active.
+        ValueError: If `path` resolves to the outputs root itself or escapes it.
     """
-    return _path("outputs", path)
+    current = _current()
+    if isinstance(current, _DebugRun):
+        result = _resolve_under("data", path)
+        result.parent.mkdir(parents=True, exist_ok=True)
+        return result
+    outputs_root = (current.directory / "outputs").resolve()
+    raw = Path(path)
+    result = (raw if raw.is_absolute() else outputs_root / raw).resolve()
+    if result == outputs_root or not result.is_relative_to(outputs_root):
+        raise ValueError(f"Path must be inside {outputs_root}: {path}")
+    result.parent.mkdir(parents=True, exist_ok=True)
+    current.outputs.add(result)
+    return result
 
 
 def tmp(path: Pathish) -> Path:
@@ -182,20 +231,20 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def _write_prefixed(stream: BinaryIO, chunk: bytes, *, at_line_start: bool) -> bool:
     stamp: bytes | None = None
-    start = 0
+    start_index = 0
     length = len(chunk)
-    while start < length:
+    while start_index < length:
         if at_line_start:
             if stamp is None:
                 stamp = f"{now()} ".encode("ascii")
             stream.write(stamp)
             at_line_start = False
-        newline = chunk.find(b"\n", start)
+        newline = chunk.find(b"\n", start_index)
         if newline == -1:
-            stream.write(chunk[start:])
+            stream.write(chunk[start_index:])
             break
-        stream.write(chunk[start : newline + 1])
-        start = newline + 1
+        stream.write(chunk[start_index : newline + 1])
+        start_index = newline + 1
         at_line_start = True
     stream.flush()
     return at_line_start
@@ -308,26 +357,96 @@ def _capture(logs_dir: Path) -> Generator[None]:
 
 @dataclass
 class _DebugRun:
+    run_id: str
     step: int = 0
+    directory: Path | None = None
 
 
 @dataclass
 class _Run:
+    run_id: str
     directory: Path
     repo: Path
     entry: Path
     metadata: dict[str, Any]
     lock: ExitStack
     streams: ExitStack
-    paths: dict[str, set[Path]]
+    inputs: set[tuple[Path, str]]
+    input_sources: dict[str, Path]
+    outputs: set[Path]
     step: int = 0
     metrics: TextIO | None = None
+
+
+class ActiveRun:
+    """Handle to an active (or just-finished) Cherries run.
+
+    Returned by [`start`][liblaf.cherries.start] and
+    [`active_run`][liblaf.cherries.active_run]. Supports use as a context
+    manager: normal exit calls [`end`][liblaf.cherries.end] and updates
+    [`dir`][liblaf.cherries.ActiveRun.dir] to the finalized directory, while
+    exceptions preserve diagnostics in the `.tmp` directory.
+    """
+
+    def __init__(self, state: _Run | _DebugRun) -> None:
+        self._state = state
+
+    @property
+    def id(self) -> str:
+        """Return the run's UUIDv7 identifier."""
+        return self._state.run_id
+
+    @property
+    def dir(self) -> Path:
+        """Return the run directory (`.tmp` while active, finalized after `end()`)."""
+        directory = self._state.directory
+        if directory is None:
+            raise RuntimeError("No run directory in DEBUG=1 mode")
+        return directory
+
+    @property
+    def debug(self) -> bool:
+        """Return whether this run is executing in `DEBUG=1` mode."""
+        return isinstance(self._state, _DebugRun)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if _active is not self._state:
+            return
+        if exc_type is None or isinstance(self._state, _DebugRun):
+            end()
+            return
+        exc_info = (exc_type, exc_val, exc_tb) if exc_val is not None else True
+        _logger.error("Cherries run failed", exc_info=exc_info)
+        try:
+            _finish(self._state, publish=False)
+        except Exception as recording_error:  # noqa: BLE001 - preserve the experiment failure
+            if exc_val is not None:
+                exc_val.add_note(f"Cherries recording failed: {recording_error}")
 
 
 def _current() -> _Run | _DebugRun:
     if _active is None:
         raise RuntimeError("No active Cherries run")
     return _active
+
+
+def active_run() -> ActiveRun:
+    """Return the active [`ActiveRun`][liblaf.cherries.ActiveRun] handle.
+
+    Raises:
+        RuntimeError: If no run is active.
+    """
+    if _active_handle is None:
+        raise RuntimeError("No active Cherries run")
+    return _active_handle
 
 
 def start(
@@ -338,12 +457,13 @@ def start(
     tags: Sequence[str] = (),
     params: Mapping[str, Any] | None = None,
     extras: Mapping[str, Any] | None = None,
-) -> None:
-    """Start an experiment at step `0` and save previously declared inputs.
+) -> ActiveRun:
+    """Start an experiment at step `0`, capturing Git source and declared inputs.
 
-    When `DEBUG=1` is set in the environment at start time, skips Git checks,
-    log redirection, and all disk recording while keeping workspace path helpers
-    and step tracking active.
+    Returns an [`ActiveRun`][liblaf.cherries.ActiveRun] handle that also works
+    as a context manager (`with cherries.start() as run:`). When `DEBUG=1` is
+    set in the environment at start time, skips Git checks, log redirection,
+    and all disk recording while still returning a handle with a UUIDv7 `id`.
 
     Args:
         project: Project name stored in `run.yaml`. Defaults to the repository
@@ -354,24 +474,31 @@ def start(
         params: Optional parameter mapping serialized into `run.yaml`.
         extras: Optional freeform extras mapping serialized into `run.yaml`.
 
+    Returns:
+        Active run handle with `id`, `dir`, and context-manager lifecycle.
+
     Raises:
         FileNotFoundError: If a previously declared input is missing.
         RuntimeError: If a run is already active, not running from a script
-            file, or Git preflight / `origin` remote resolution fails.
+            file, or Git capture / `origin` remote resolution fails.
         TypeError: If `tags` is passed as a bare `str`.
     """
-    global _active  # noqa: PLW0603
+    global _active, _active_handle  # noqa: PLW0603
     if _active is not None:
         raise RuntimeError("A Cherries run is already active")
     if isinstance(tags, str):
         raise TypeError("tags must be a sequence of strings, not str")
     if os.getenv("DEBUG") == "1":
-        _active = _DebugRun()
-        return
+        debug_state = _DebugRun(run_id=str(uuid.uuid7()))
+        handle = ActiveRun(debug_state)
+        _active = debug_state
+        _active_handle = handle
+        return handle
     start_time = now()
     entry = _script()
     repo = _git.root(entry.parent)
-    _git.preflight(repo)
+    entry_bytes = entry.read_bytes()
+    source = _git.capture(repo)
     resolved_project = project if project is not None else _git.project(repo)
     run_id = str(uuid.uuid7())
     data: dict[str, Any] = {
@@ -386,7 +513,11 @@ def start(
             "start": start_time,
             "end": None,
         },
-        "source": None,
+        "source": {
+            "entry": entry.relative_to(repo).as_posix(),
+            "base": source.base,
+            "head": source.head,
+        },
         "params": dict(params or {}),
         "artifacts": empty_artifacts(),
     }
@@ -399,48 +530,59 @@ def start(
         lock = setup.enter_context(ExitStack())
         streams = setup.enter_context(ExitStack())
         lock.enter_context(lock_run(directory))
+        source_dir = directory / "src"
+        atomic_bytes(source_dir / entry.name, entry_bytes)
+        if source.patch:
+            atomic_bytes(source_dir / "diff.patch", source.patch)
         atomic_bytes(directory / "run.yaml", encoded)
         streams.enter_context(_capture(directory / "logs"))
         _logger.info("Cherries started %s", run_id)
-        paths = {role: declared.copy() for role, declared in _declarations.items()}
-        current = _Run(directory, repo, entry, data, lock, streams, paths)
+        declared = list(_input_declarations)
+        current = _Run(
+            run_id=run_id,
+            directory=directory,
+            repo=repo,
+            entry=entry,
+            metadata=data,
+            lock=lock,
+            streams=streams,
+            inputs=set(declared),
+            input_sources={},
+            outputs=set(),
+        )
         try:
-            _collect_role(current, "inputs", paths["inputs"])
+            _collect_inputs(current, declared)
         except Exception:
             _logger.exception("Cherries could not capture the declared inputs")
             raise
         setup.pop_all()
+        handle = ActiveRun(current)
         _active = current
+        _active_handle = handle
+        return handle
 
 
-def _collect_role(current: _Run, role: str, paths: set[Path]) -> list[Path]:
-    if not paths:
-        return []
-    missing: list[Path] = []
-    directory = current.directory / role
-    root = (current.entry.parent.parent / "data").resolve()
-    entries = current.metadata["artifacts"][role]
+def _collect_inputs(current: _Run, items: Sequence[tuple[Path, str]]) -> None:
+    if not items:
+        return
+    directory = current.directory / "inputs"
+    entries = current.metadata["artifacts"]["inputs"]
     try:
-        for source in sorted(paths):
-            try:
-                source.stat()
-            except FileNotFoundError:
-                if role == "inputs":
-                    raise
-                missing.append(source)
-                continue
-            copy_artifact(source, root, directory, entries)
+        for source, logical in sorted(items, key=lambda pair: (pair[1], pair[0])):
+            source.stat()
+            copy_input(source, logical, directory, entries, current.input_sources)
     finally:
         if entries:
-            current.metadata["artifacts"][role] = dict(sorted(entries.items()))
+            current.metadata["artifacts"]["inputs"] = dict(sorted(entries.items()))
             write_yaml(current.directory / "run.yaml", current.metadata)
-    return missing
 
 
-def _save_record(current: _Run, *, publish: bool) -> None:
+def _save_record(current: _Run, *, publish: bool) -> dict[str, dict[str, Any]]:
     current.metadata["time"]["end"] = now()
     write_yaml(current.directory / "run.yaml", current.metadata)
-    missing = _collect_role(current, "outputs", current.paths["outputs"])
+    outputs_dir = current.directory / "outputs"
+    output_entries, missing = index_outputs(outputs_dir, current.outputs)
+    current.metadata["artifacts"]["outputs"] = output_entries
     if current.metrics is not None:
         current.metrics.close()
         current.metrics = None
@@ -452,19 +594,9 @@ def _save_record(current: _Run, *, publish: bool) -> None:
             list(METRIC_SCHEMA),
         ).sink_parquet(current.directory / "metrics.parquet")
         path.unlink()
-    source = _git.capture(current.repo)
-    current.metadata["source"] = {
-        "entry": current.entry.relative_to(current.repo).as_posix(),
-        "base": source.base,
-        "head": source.head,
-    }
-    source_dir = current.directory / "src"
-    copy(current.entry, source_dir / current.entry.name)
-    if source.patch:
-        atomic_bytes(source_dir / "diff.patch", source.patch)
     validate_metadata(
         current.metadata,
-        expected_run_id=current.directory.name.removesuffix(".tmp"),
+        expected_run_id=current.run_id,
         unfinished=not publish,
     )
     write_yaml(current.directory / "run.yaml", current.metadata)
@@ -472,35 +604,49 @@ def _save_record(current: _Run, *, publish: bool) -> None:
         raise FileNotFoundError(
             "Missing declared artifacts: " + ", ".join(map(str, missing))
         )
-    _logger.info("Cherries saved %s", current.metadata["id"])
+    _logger.info("Cherries saved %s", current.run_id)
+    return output_entries
 
 
 def _finish(current: _Run, *, publish: bool) -> None:
-    global _active  # noqa: PLW0603
+    global _active, _active_handle  # noqa: PLW0603
     try:
         with current.lock:
             with current.streams:
-                _save_record(current, publish=publish)
+                output_entries = _save_record(current, publish=publish)
             if publish:
-                destination = current.directory.with_name(current.metadata["id"])
+                destination = current.directory.with_name(current.run_id)
                 current.directory.rename(destination)
+                current.directory = destination
+                if output_entries:
+                    sync_outputs(
+                        destination / "outputs",
+                        (current.entry.parent.parent / "data").resolve(),
+                        output_entries,
+                    )
     finally:
         _active = None
+        _active_handle = None
 
 
 def end() -> None:
-    """Finish the active run, saving outputs, metrics, and Git state.
+    """Finish the active run, indexing outputs, publishing, and syncing to `<study>/data/`.
 
-    Finalizes the `.tmp` directory atomically on success. Under `DEBUG=1`,
-    simply ends debug mode without writing to disk.
+    Finalizes the `.tmp` directory atomically on success before syncing outputs
+    back to `<study>/data/`. Under `DEBUG=1`, simply ends debug mode without
+    writing to disk.
 
     Raises:
-        RuntimeError: If no run is active or end-of-run capture fails.
+        RuntimeError: If no run is active.
+        FileNotFoundError: If a declared output is missing.
+        ValueError: If outputs contain symlinks, hard links, or unregistered files.
+        OSError: If log flushing, publishing, or syncing outputs fails.
     """
-    global _active  # noqa: PLW0603
+    global _active, _active_handle  # noqa: PLW0603
     current = _current()
     if isinstance(current, _DebugRun):
         _active = None
+        _active_handle = None
         return
     _finish(current, publish=True)
 
@@ -535,7 +681,12 @@ def _resolve_config_type(main: Callable[..., Any]) -> type[BaseModel] | None:
     }:
         return None
     first = parameters[0]
-    config_type = get_type_hints(main).get(first.name)
+    hint_target: Any = main
+    if isinstance(main, functools.partial):
+        hint_target = main.func
+    elif not inspect.isroutine(main) and callable(main):
+        hint_target = main.__call__
+    config_type = get_type_hints(hint_target).get(first.name)
     if not (isinstance(config_type, type) and issubclass(config_type, BaseModel)):
         raise TypeError(
             f"Parameter {first.name!r} of {name} must be annotated with a BaseConfig subclass, got {config_type!r}"
@@ -543,9 +694,35 @@ def _resolve_config_type(main: Callable[..., Any]) -> type[BaseModel] | None:
     return config_type
 
 
+def _resolve_config(
+    main: Callable[..., Any],
+    config_type: type[BaseModel] | None,
+    config: BaseModel | None,
+) -> BaseModel | None:
+    name = getattr(main, "__name__", repr(main))
+    if config is not None:
+        if not isinstance(config, BaseModel):
+            raise TypeError(
+                f"config must be a BaseConfig instance, got {type(config).__name__}"
+            )
+        if config_type is None:
+            raise TypeError(f"{name} does not accept a config parameter")
+        if not isinstance(config, config_type):
+            raise TypeError(
+                f"Expected {config_type.__name__} for {name}, got {type(config).__name__}"
+            )
+        return config
+    if config_type is None:
+        return None
+    if issubclass(config_type, BaseSettings):
+        return config_type(_cli_parse_args=True)
+    return config_type()
+
+
 def run[T](
     main: Callable[..., T],
     *,
+    config: BaseModel | None = None,
     project: str | None = None,
     name: str | None = None,
     description: str | None = None,
@@ -556,19 +733,16 @@ def run[T](
 
     If `main` declares a positional parameter, its type annotation must be a
     [`BaseConfig`][liblaf.cherries.BaseConfig] (or Pydantic `BaseModel`)
-    subclass. `run` instantiates it with no arguments, saves its JSON dump
-    under `run.yaml`'s `params`, and passes the instance to `main`.
-
-    When recording, Cherries saves the outputs before returning. Use the ID
-    in the completion log with `cherries path` to locate the saved files.
-    If `main` raises, Cherries tries to save the traceback, available files,
-    metrics and Git state in the unfinished `.tmp` directory before
-    re-raising the original exception.
+    subclass. When `config` is omitted, `run` instantiates the subclass before
+    starting recording (parsing CLI flags for `BaseConfig` / `BaseSettings`),
+    saves `model_dump(mode="json")` under `run.yaml`'s `params`, and passes the
+    instance to `main`.
 
     Args:
         main: Synchronous function taking either zero arguments or one
             `BaseConfig`-annotated positional parameter. Coroutines and
             generators are rejected before recording starts.
+        config: Optional pre-constructed config instance, skipping CLI parsing.
         project: Project name stored in `run.yaml`. Defaults to the repository
             name extracted from the `origin` Git remote URL.
         name: Human-readable run name. Defaults to the entry script stem.
@@ -580,42 +754,25 @@ def run[T](
         The return value of `main`, including in debug mode.
 
     Raises:
-        RuntimeError: If a run is already active or Git preflight/capture fails.
-        TypeError: If `main` has an unsupported signature or execution mode.
+        RuntimeError: If a run is already active or Git capture fails.
+        TypeError: If `main` or `config` has an unsupported signature or type.
         FileNotFoundError: If an input is missing at capture time or an output
             is missing when the experiment finishes.
     """
     config_type = _resolve_config_type(main)
-    start(
+    resolved_config = _resolve_config(main, config_type, config)
+    params: Mapping[str, Any] | None = None
+    if resolved_config is not None and os.getenv("DEBUG") != "1":
+        params = resolved_config.model_dump(mode="json")
+    with start(
         project=project,
         name=name,
         description=description,
         tags=tags,
+        params=params,
         extras=extras,
-    )
-    try:
-        if config_type is not None:
-            config = config_type()
-            if isinstance(_active, _Run):
-                _active.metadata["params"] = config.model_dump(mode="json")
-                write_yaml(_active.directory / "run.yaml", _active.metadata)
-            result = main(config)
-        else:
-            result = main()
-    except BaseException as error:
-        if isinstance(_active, _DebugRun):
-            end()
-            raise
-        _logger.exception("Cherries run failed")
-        try:
-            current = _current()
-            assert isinstance(current, _Run)
-            _finish(current, publish=False)
-        except Exception as recording_error:  # noqa: BLE001 - preserve the experiment failure
-            error.add_note(f"Cherries recording failed: {recording_error}")
-        raise
-    end()
-    return result
+    ):
+        return main(resolved_config) if resolved_config is not None else main()
 
 
 def log_metric(

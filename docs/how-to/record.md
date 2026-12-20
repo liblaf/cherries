@@ -68,11 +68,23 @@ if __name__ == "__main__":
 ```
 
 - Give the [configuration][liblaf.cherries.BaseConfig] fields defaults.
-  Cherries constructs `Config()` from the annotation and saves the values
-  in `params`. For a script without parameters, use `def main() -> None:`.
-- Read from `cherries.input` and write to a different `cherries.output`.
-  Keep inputs unchanged during the run and close all outputs before returning.
-  Use `cherries.tmp("preview.csv")` for a scratch file you can discard.
+  `BaseConfig` inherits from `pydantic_settings.BaseSettings` (supporting
+  kebab-case CLI flags with `--flag`/`--no-flag` booleans as well as standard
+  `BaseSettings` environment-variable loading): `cherries.run(main)`
+  parses CLI flags into it before recording starts and saves finite
+  JSON-compatible values in `params`. Pass an explicit
+  `config=` to skip CLI parsing, or use `def main() -> None:` when no config is
+  needed.
+- Read from `cherries.input` (relative to `<study>/data/` or any external path,
+  with optional `name=`) and write inside `main` to `cherries.output` (which
+  isolates outputs in `<run>.tmp/outputs/` and syncs them back to `<study>/data/`
+  on completion). Keep inputs unchanged during the run and close all outputs
+  before returning. Use `cherries.tmp("preview.csv")` for a scratch file you can
+  discard.
+- Call [`cherries.active_run`][liblaf.cherries.active_run] inside a run (or use
+  `with cherries.start() as run:`) to access `run.id` and `run.dir`, and
+  [`cherries.get_run`][liblaf.cherries.get_run] to inspect saved local runs in
+  Python.
 - Use [`log_metric`][liblaf.cherries.log_metric] for a measured number.
   For iterative calculations, pass `step=...` to identify the iteration.
 

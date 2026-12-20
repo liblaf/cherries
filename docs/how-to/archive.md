@@ -46,9 +46,9 @@ export RESTIC_PASSWORD_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cherries/restic-p
 ```
 
 Keep both settings together. `CHERRIES_REMOTE` bypasses the password file
-in user configuration. **Without a password source, a first push can
-initialize an archive with an empty password.** To reuse this pair across
-shells, see [User settings](../reference/configuration.md#user-settings).
+in user configuration, and Cherries fails fast if no password source is set.
+To reuse this pair across shells, see
+[User settings](../reference/configuration.md#user-settings).
 
 ## Publish a run
 

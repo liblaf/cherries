@@ -259,16 +259,21 @@ def test_explicit_project_limits_queries_archiving_and_cleanup(repo: Path) -> No
     assert {r.id for r in primary.select_runs(all_runs=True)} == {"selected", "unused"}
     with pytest.raises(ValueError, match="project"):
         primary.remove(protected)
-    assert primary.prune(tags=["keep"], unfinished=True) == {
+    assert primary.prune(tags=["keep"]) == {
         "keep": ["selected"],
         "remove": ["unused"],
     }
+    assert primary.gc() == []
     assert protected.exists()
     assert pending.exists()
+    assert other.gc(dry_run=True) == ["active.tmp"]
+    assert pending.exists()
+    assert other.gc() == ["active.tmp"]
+    assert not pending.exists()
     assert {r.id for r in LocalStore(repo).runs()} == {"selected", "protected"}
 
 
-def test_cleanup_skips_live_runs_but_can_remove_abandoned_runs(repo: Path) -> None:
+def test_cleanup_skips_live_runs_but_gc_removes_abandoned_runs(repo: Path) -> None:
     local = LocalStore(repo)
     make_run(local, "keep")
     abandoned = make_run(local, "abandoned", unfinished=True)
@@ -279,19 +284,17 @@ from liblaf import cherries
 from liblaf.cherries._storage import LocalStore
 
 store = LocalStore(Path(__file__).parent)
-cherries.start()
-active, = [r for r in store.runs(unfinished=True) if r.id != "abandoned"]
-try:
-    active.remove()
-except BlockingIOError:
-    pass
-else:
-    raise AssertionError("Removed an active experiment")
-for dry_run in (True, False):
-    plan = store.prune(["keep"], unfinished=True, dry_run=dry_run)
-    assert plan["remove"] == ["abandoned.tmp"]
-assert active.directory.exists()
-cherries.end()
+with cherries.start() as run:
+    active = store.get(run.dir)
+    try:
+        active.remove()
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("Removed an active experiment")
+    assert store.gc(dry_run=True) == ["abandoned.tmp"]
+    assert store.gc(dry_run=False) == ["abandoned.tmp"]
+    assert active.directory.exists()
 """,
     )
     assert not abandoned.exists()
@@ -340,11 +343,11 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     assert sorted(r.id for r in store.runs()) == ["run-a", "run-b", "run-c"]
     assert pending.exists()
 
-    assert store.prune(tags=["selected"], unfinished=True) == {
-        "keep": ["run-c", "run-b", "run-a"],
-        "remove": ["run-wip.tmp"],
-    }
+    assert store.gc(dry_run=True) == ["run-wip.tmp"]
+    assert pending.exists()
+    assert store.gc() == ["run-wip.tmp"]
     assert not pending.exists()
+    assert sorted(r.id for r in store.runs()) == ["run-a", "run-b", "run-c"]
 
 
 def test_select_runs_supports_all_tags_lineage_and_rejects_invalid_combos(
@@ -421,7 +424,9 @@ def test_local_get_supports_ids_unfinished_ids_paths_and_detects_ambiguity(
     repo: Path, saved: Path
 ) -> None:
     local = LocalStore(repo)
-    assert local.get(saved.name).directory == saved
+    run = local.get(saved.name)
+    assert run.directory == saved
+    assert run.dir == saved
     assert local.get(saved).directory == saved
     pending = make_run(
         local,
@@ -625,3 +630,46 @@ def test_edit_order_add_edge_cases_and_verify_symlink_rejection(
     (saved / "src/diff.patch").mkdir()
     with pytest.raises(ValueError, match=r"diff\.patch"):
         run.verify()
+
+
+def test_store_gc_corrupt_tmp_get_normalization_show_validation_and_add_str(
+    repo: Path, saved: Path, tmp_path: Path
+) -> None:
+    local = LocalStore(repo)
+
+    # get() handles normalized '..' paths and symlinked ancestors above runs_dir.
+    dotted = saved.parent / ".." / saved.parent.name / saved.name
+    assert local.get(dotted).directory == saved
+    alias_repo = tmp_path / "repo-link"
+    alias_repo.symlink_to(repo, target_is_directory=True)
+    linked_run = alias_repo / saved.relative_to(repo)
+    assert local.get(linked_run).directory == saved
+
+    # Run.add() accepts str paths and rejects empty source directories.
+    note = tmp_path / "note.txt"
+    note.write_text("hello")
+    local.get(saved.name).add(str(note), "reports/note.txt")
+    assert (saved / "reports/note.txt").read_text() == "hello"
+    empty_dir = tmp_path / "empty-dir"
+    (empty_dir / "nested").mkdir(parents=True)
+    with pytest.raises(ValueError, match="contains no files"):
+        local.get(saved.name).add(empty_dir, "assets/empty")
+
+    # LocalStore.gc() removes corrupt/missing-run.yaml .tmp dirs when unfiltered.
+    broken_tmp = local.runs_dir / "2026/11/15/broken-orphan.tmp"
+    broken_tmp.mkdir(parents=True)
+    (broken_tmp / "run.yaml").write_text("not: [valid", encoding="utf-8")
+    assert local.gc(dry_run=True) == ["broken-orphan.tmp"]
+    assert broken_tmp.exists()
+    assert local.gc() == ["broken-orphan.tmp"]
+    assert not broken_tmp.exists()
+
+    # LocalStore.show() and list_metadata() validate run.yaml schema.
+    bad = make_run(local, "schema-bad", outputs={"x": b"1"})
+    data = local.get(bad.name).metadata
+    del data["version"]
+    write_yaml(bad / "run.yaml", data)
+    with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
+        local.show(bad.name)
+    with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
+        local.list_metadata()

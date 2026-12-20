@@ -95,11 +95,31 @@ def root(path: Path) -> Path:
 def main_root(path: Path) -> Path:
     """Return the main repository directory shared across all Git worktrees."""
     resolved = path.resolve()
-    raw = Path(
-        os.fsdecode(_git(resolved, "rev-parse", "--git-common-dir").rstrip(b"\r\n"))
+    lines = _git(
+        resolved,
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-dir",
+        "--git-common-dir",
+    ).splitlines()
+    toplevel, git_dir, common_dir = (
+        Path(os.fsdecode(line)).resolve() for line in lines
     )
-    common = (raw if raw.is_absolute() else (resolved / raw)).resolve()
-    return common.parent if common.name == ".git" else common
+    if git_dir == common_dir:
+        return toplevel
+    worktree = _git(
+        resolved,
+        "config",
+        "--file",
+        str(common_dir / "config"),
+        "--get",
+        "core.worktree",
+        required=False,
+    ).rstrip(b"\r\n")
+    if worktree:
+        return (common_dir / os.fsdecode(worktree)).resolve()
+    return common_dir.parent if common_dir.name == ".git" else common_dir
 
 
 def _clean_submodule_head(path: Path, name: str) -> str:
@@ -194,13 +214,6 @@ def _base_commit(repo: Path, head: str) -> str:
     return base
 
 
-def preflight(repo: Path) -> None:
-    """Fail fast before running if HEAD, origin/HEAD, or LFS/submodules are invalid."""
-    repo = repo.resolve()
-    head, _, _, _ = _inspect(repo)
-    _base_commit(repo, head)
-
-
 def capture(repo: Path) -> SourceCapture:
     """Return HEAD, durable base commit, and binary diff from base without mutating Git."""
     repo = repo.resolve()
@@ -221,6 +234,16 @@ def capture(repo: Path) -> SourceCapture:
             "GIT_OBJECT_DIRECTORY": str(objects),
         }
         _git(repo, "read-tree", head, env=env)
+        if removed:
+            _git(
+                repo,
+                "update-index",
+                "--force-remove",
+                "-z",
+                "--stdin",
+                env=env,
+                data=b"\0".join(os.fsencode(path) for path in removed) + b"\0",
+            )
         for name, oid in submodules.items():
             _git(
                 repo,
@@ -231,16 +254,6 @@ def capture(repo: Path) -> SourceCapture:
                 oid,
                 name,
                 env=env,
-            )
-        if removed:
-            _git(
-                repo,
-                "update-index",
-                "--force-remove",
-                "-z",
-                "--stdin",
-                env=env,
-                data=b"\0".join(os.fsencode(path) for path in removed) + b"\0",
             )
         if present:
             _git(

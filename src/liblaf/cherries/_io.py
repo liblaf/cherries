@@ -7,21 +7,30 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, override
 
+import polars as pl
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from yaml.constructor import ConstructorError
 
+type Pathish = str | os.PathLike[str]
 ARTIFACT_ROLES = ("inputs", "outputs")
+METRIC_SCHEMA = {
+    "key": pl.String,
+    "value": pl.Float64,
+    "step": pl.Int64,
+    "timestamp_ms": pl.Int64,
+}
 _COMMIT_PATTERN = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
 _REFLINK_FALLBACK_ERRNOS = frozenset(
     {
@@ -160,6 +169,17 @@ class RunMeta(BaseModel):
             raise ValueError("description must be a string or omitted")
         return value
 
+    @field_validator("params", "extras")
+    @classmethod
+    def _json_compatible(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"Expected finite JSON-compatible mapping: {error}"
+            ) from error
+        return value
+
 
 _RUN_META_KEYS = tuple(RunMeta.model_fields)
 
@@ -216,9 +236,7 @@ def _atomic_write(path: Path) -> Generator[BinaryIO]:
         temporary.unlink(missing_ok=True)
 
 
-def _files_to_copy(
-    source: Path, destination: Path, *, source_root: Path | None = None
-) -> Iterator[tuple[Path, Path]]:
+def _files_to_copy(source: Path, destination: Path) -> Iterator[tuple[Path, Path]]:
     """Resolve links and omit empty directories while walking a source tree."""
     ancestors: set[tuple[int, int]] = set()
 
@@ -229,8 +247,6 @@ def _files_to_copy(
         if stat.S_ISLNK(info.st_mode):
             src = src.resolve(strict=True)
             info = src.stat()
-        if source_root is not None and not src.is_relative_to(source_root):
-            raise ValueError(f"Artifact outside {source_root}: {src}")
         if stat.S_ISREG(info.st_mode):
             yield src, dst
             return
@@ -249,7 +265,10 @@ def _files_to_copy(
 
 def copy(source: Path, destination: Path) -> Path:
     """Copy a script or report, preferring reflinks where available."""
-    for src, dst in _files_to_copy(source, destination):
+    files = list(_files_to_copy(source, destination))
+    if not files:
+        raise ValueError(f"Source directory contains no files: {source}")
+    for src, dst in files:
         _copy_file(src, dst)
     return destination
 
@@ -352,21 +371,122 @@ def artifact_files(directory: Path) -> dict[str, Path]:
     return {path.relative_to(directory).as_posix(): path for path in visit(directory)}
 
 
-def copy_artifact(
+def _check_artifact_conflict(entries: Mapping[str, Any], name: str) -> None:
+    prefix = f"{name}/"
+    if any(
+        parent.as_posix() in entries for parent in PurePosixPath(name).parents
+    ) or any(key.startswith(prefix) for key in entries):
+        raise ValueError(f"Artifact file/directory conflict: {name}")
+
+
+def copy_input(
     source: Path,
-    source_root: Path,
+    logical: str,
     directory: Path,
     entries: dict[str, dict[str, Any]],
+    sources: dict[str, Path],
 ) -> None:
-    """Keep the first snapshot of each file across overlapping registrations."""
-    destination = directory / source.relative_to(source_root)
-    for src, dst in _files_to_copy(source, destination, source_root=source_root):
+    """Copy an input file or directory into `inputs/<logical>`, rejecting collisions."""
+    destination = directory / logical
+    for src, dst in _files_to_copy(source, destination):
         name = dst.relative_to(directory).as_posix()
+        if not is_valid_relpath(name):
+            raise ValueError(f"Invalid artifact name: {name}")
         if name in entries:
+            if sources.get(name) != src:
+                raise ValueError(
+                    f"Input artifact conflict for {name!r}: "
+                    f"{sources.get(name)} vs {src} (specify a distinct name=)"
+                )
             continue
+        _check_artifact_conflict(entries, name)
         _copy_file(src, dst)
         digest, size = identity(dst)
         entries[name] = {"sha256": digest, "size": size}
+        sources[name] = src
+
+
+def prune_empty_tree(directory: Path) -> None:
+    """Remove empty subdirectories bottom-up, and directory itself if empty."""
+    if not directory.is_dir() or directory.is_symlink():
+        return
+    for child in list(directory.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            prune_empty_tree(child)
+    try:
+        directory.rmdir()
+    except OSError as error:
+        if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+            raise
+
+
+def index_outputs(
+    outputs_dir: Path,
+    targets: Iterable[Path],
+) -> tuple[dict[str, dict[str, Any]], list[Path]]:
+    """Hash registered files written directly inside `outputs_dir`."""
+    entries: dict[str, dict[str, Any]] = {}
+    missing: list[Path] = []
+
+    def record_file(path: Path) -> None:
+        name = path.relative_to(outputs_dir).as_posix()
+        if not is_valid_relpath(name):
+            raise ValueError(f"Invalid artifact name: {name}")
+        if name in entries:
+            return
+        digest, size = identity(path)
+        entries[name] = {"sha256": digest, "size": size}
+
+    def visit(path: Path) -> None:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"Symlink in local artifacts: {path}")
+        if stat.S_ISDIR(info.st_mode):
+            for child in sorted(path.iterdir()):
+                visit(child)
+            return
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            record_file(path)
+            return
+        raise ValueError(f"Expected an independent artifact file: {path}")
+
+    for target in sorted(targets):
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            missing.append(target)
+            continue
+        visit(target)
+
+    actual = artifact_files(outputs_dir)
+    unregistered = sorted(actual.keys() - entries.keys())
+    if unregistered:
+        raise ValueError("Unregistered files in outputs: " + ", ".join(unregistered))
+    prune_empty_tree(outputs_dir)
+    return dict(sorted(entries.items())), missing
+
+
+def _check_sync_target(data_dir: Path, name: str) -> Path:
+    current = data_dir
+    for part in PurePosixPath(name).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Cannot sync output through symlink: {current}")
+    return current
+
+
+def sync_outputs(
+    outputs_dir: Path,
+    data_dir: Path,
+    entries: Mapping[str, Any],
+) -> None:
+    """Copy recorded outputs back into `<study>/data/` using reflinks where available."""
+    resolved_data = data_dir.resolve()
+    targets = [
+        (name, _check_sync_target(resolved_data, name)) for name in sorted(entries)
+    ]
+    for name, dest in targets:
+        _copy_file(outputs_dir / name, dest)
 
 
 def validate_metadata(

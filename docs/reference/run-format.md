@@ -33,35 +33,33 @@ These repository `.gitignore` entries cover studies under `exp/`.
 
 ### Path helpers
 
-Each helper returns an absolute, resolved working path. It accepts a
-relative path or an absolute path strictly inside its root. The root
-itself and paths outside it are invalid.
+Each helper returns an absolute, resolved path.
 
-| Helper | Root | Capture |
+| Helper | Location | Capture |
 | --- | --- | --- |
-| [`input`][liblaf.cherries.input] before a run | `data/` | At the start of each recorded run of that script |
-| `input` during a run | `data/` | On first registration, before returning the path |
-| [`output`][liblaf.cherries.output] | `data/` | Final contents when `main` returns or [`end`][liblaf.cherries.end] runs |
-| [`tmp`][liblaf.cherries.tmp] | `tmp/` | Never registered as an artifact |
+| [`input`][liblaf.cherries.input] before a run | `<study>/data/` (relative) or any external path | At the start of each recorded run of that script |
+| `input` during a run | `<study>/data/` (relative) or any external path | On first registration, before returning the path |
+| [`output`][liblaf.cherries.output] (active run only) | `<run>.tmp/outputs/` (synced to `<study>/data/` on publish; `<study>/data/` in `DEBUG=1`) | Indexed in place at `end()`, then synced back to `<study>/data/` |
+| [`tmp`][liblaf.cherries.tmp] | `<study>/tmp/` | Never registered as an artifact |
 
 `output` and `tmp` create missing parent directories. Directory
 registrations include files recursively. For overlapping input
-registrations the first copy of a file wins. `data/` may itself be a
-symlink. Links inside it must resolve within the resolved data directory.
-Copies use filesystem reflinks where supported.
+registrations of the same source file, the first copy wins; distinct external
+sources with the same default basename require a distinct `name=` argument.
+`data/` may itself be a symlink. Copies use filesystem reflinks where supported.
 
 ### Files inside a run
 
 | Path | Contents |
 | --- | --- |
 | `run.yaml` | [Manifest](#runyaml) |
-| `inputs/`, `outputs/` | Registered files, with paths relative to `data/` |
+| `inputs/`, `outputs/` | Registered files (`outputs/` written directly during the run and synced to `data/` on publish) |
 | `logs/stdout.log`, `logs/stderr.log` | Timestamped standard output and error, including inherited child process streams |
 | `logs/root.log` | Python root logger output |
 | `metrics.jsonl` | Temporary stream of [metric rows](#metrics) during recording |
 | `metrics.parquet` | Final metric rows, if any |
-| `src/<script>.py` | Entry script copied at the end of the run |
-| `src/diff.patch` | Git patch against `source.base`, if there are changes |
+| `src/<script>.py` | Entry script copied at the start of the run |
+| `src/diff.patch` | Git patch against `source.base` captured at the start of the run, if there are changes |
 | `README.md`, `README.html`, `reports/`, `assets/` | Optional [reports and figures](../how-to/report.md) |
 
 ## `run.yaml`
@@ -84,8 +82,8 @@ are invalid.
 | `params` | Parameter mapping. [`run`][liblaf.cherries.run] saves the configuration's `model_dump(mode="json")` or `{}` without a configuration. [`start`][liblaf.cherries.start] accepts a mapping directly. |
 | `artifacts` | Separate `inputs` and `outputs` mappings keyed by relative file path. Each value contains a lowercase `sha256` digest and `size` in bytes. |
 
-At startup, `time.end` and `source` are `null`. Both can be populated in a
-failed run. The [directory suffix](../design/cherries/storage.md#what-a-tmp-directory-means)
+At startup, `source` is already populated and `time.end` is `null`. The
+[directory suffix](../design/cherries/storage.md#what-a-tmp-directory-means)
 indicates completion. [`edit`](../design/cherries/cli.md#annotate-and-add-reports)
 can change `name`, `description`, `tags` and `extras` after completion.
 
@@ -127,15 +125,15 @@ artifacts:
 
 ## Source files
 
-Recording checks Git at startup and captures the working tree again at
-the end. The final capture determines `source` and the files under `src/`.
+Recording captures the entry script and Git working tree at startup (`start()`).
+Later edits during execution do not modify `source` or the files under `src/`.
 
 | Item | Definition |
 | --- | --- |
 | `source.entry` | Entry script's path relative to the worktree root |
-| `source.head` | Commit checked out at capture time |
+| `source.head` | Commit checked out at startup |
 | `source.base` | Result of `git merge-base HEAD refs/remotes/origin/HEAD`, required even with an explicit project name |
-| `src/diff.patch` | Binary-capable diff from `source.base` to the final working tree, omitted when empty |
+| `src/diff.patch` | Binary-capable diff from `source.base` to the startup working tree, omitted when empty |
 
 The patch includes changes committed since the base, staged and unstaged
 changes, deletions and untracked files that Git does not ignore. Cherries
