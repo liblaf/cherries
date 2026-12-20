@@ -25,7 +25,9 @@ source .venv/bin/activate
 ## Calculate the first midpoint
 
 Create a **study**, the directory where you'll work. Keep the script in
-`src/` and the files it reads and writes in `data/`.
+`src/` and the files it reads and writes in `data/`. Add `/cherries/` and
+`/exp/centroid/data/` to your project's `.gitignore` so the run records and
+working files stay out of Git.
 
 ```bash
 mkdir -p exp/centroid/src exp/centroid/data
@@ -40,7 +42,7 @@ x,y,z
 ```
 
 Save this script as `10-run.py` in the study's `src/` directory.
-You can also [download the script](../design/cherries/example.py).
+You can also [download the script](example.py).
 
 ```python title="exp/centroid/src/10-run.py"
 import polars as pl
@@ -99,18 +101,19 @@ x,y,z
 ## Find the saved copy
 
 Each **run** keeps its own copies of the files you marked with
-`cherries.input` and `cherries.output`. Find both runs for `10-run.py`.
+`cherries.input` and `cherries.output`. Search by script path to find
+both runs in the centroid study.
 
 ```bash
-cherries list --search 10-run
+cherries log --search centroid/src/10-run.py
 ```
 
 The newest run comes first. Both rows have the same name, but each ID
 matches a different `Cherries saved` message. Your IDs will differ.
 
 ```text {.no-copy title="Output — most recent run first"}
-01a287f1-dc52-7474-968f-b511dc190f38    10-run
-01a287f1-db39-76d1-9db7-c05b5255e46c    10-run
+01a287f1-dc52-7474-968f-b511dc190f38    FINISHED    10-run
+01a287f1-db39-76d1-9db7-c05b5255e46c    FINISHED    10-run
 ```
 
 To find the first calculation's directory, replace `RUN_ID` with its ID

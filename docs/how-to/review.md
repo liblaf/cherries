@@ -25,21 +25,23 @@ cherries/runs/2026/12/18/01a287f1-dc52-7474-968f-b511dc190f38/outputs/centroid.c
 Each path tells you how the run used the file. A run that produced it
 lists it under `outputs/`. A run that read it lists it under `inputs/`.
 A run directory ending in `.tmp` belongs to an [unfinished run](#inspect-an-unfinished-run).
+Omit the suffix when copying its ID from a path.
 
 Open the matching files. For the original midpoint, look for the row
 `1.0,2.0,3.0`. The directory name immediately before `outputs/` is the
 **run ID**. Use it to [check the run](#check-a-candidate).
 
-**If you know the script name**, search the run list instead.
+**If you know the study or script**, search for part of its path.
+Including the study directory distinguishes scripts with the same name.
 
 ```bash
-cherries list --search 10-run
+cherries log --search centroid/src/10-run.py
 ```
 
-The first column is the ID. `--search` matches the run name and description
-only. It misses filenames such as `centroid.csv` unless someone included
-them in one of those fields. [List filters](../design/cherries/cli.md#query-and-locate)
-can narrow the results by tag or parameter.
+The first column is the ID. `--search` matches the entry script path,
+run name and description. Use `find` above for output filenames.
+[Log filters](../reference/cli.md#query-and-locate) can narrow the
+results by tag or parameter.
 
 ## Check a candidate
 
@@ -80,14 +82,17 @@ code](reproduce.md). To make this ID easier to find next time,
 
 ## Inspect an unfinished run
 
-If the script failed or is still running, list the unfinished runs.
+Find runs that stopped before publishing their results.
 
 ```bash
-cherries list --unfinished
+cherries log --status FAILED
 ```
 
-Replace `RUN_ID` with the ID from the first column, including its `.tmp`
-suffix.
+Use `cherries log --status RUNNING` to check active jobs or
+`cherries log --status ALL` to see them alongside finished and failed
+runs. The second column shows the status.
+
+Use the first column as `RUN_ID` for either status.
 
 ```bash
 cherries path RUN_ID
@@ -96,5 +101,7 @@ cherries path RUN_ID
 In that directory, look near the end of `logs/stderr.log` for a traceback
 or a missing file. Python's root logger writes to `logs/root.log`.
 
-An active process may still be writing logs. If the run has just finished,
-check `cherries list` again for the same ID without `.tmp`.
+An active process may still be writing logs. If it finishes, the directory
+moves. Run `cherries path RUN_ID` again with the same ID to find it.
+In Python, pass that ID to `cherries.get_run` and read its
+[`status`][liblaf.cherries.Run.status] property.

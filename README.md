@@ -11,7 +11,7 @@ and recover the source from Git and the recorded patch.
 [Documentation](https://liblaf.github.io/cherries/) ·
 [Tutorial](https://liblaf.github.io/cherries/tutorials/) ·
 [Python API](https://liblaf.github.io/cherries/reference/liblaf/cherries/) ·
-[CLI](https://liblaf.github.io/cherries/design/cherries/cli/)
+[CLI](https://liblaf.github.io/cherries/reference/cli/)
 
 ## Install in your project
 
@@ -31,7 +31,9 @@ source .venv/bin/activate
 ## Record a run
 
 Create a study for a script that calculates the midpoint of two points.
-Use a project where `exp/centroid/` is free.
+Choose an unused `exp/centroid/` directory. [Ignore the run store and working
+data](https://liblaf.github.io/cherries/reference/run-format/#directory-layout)
+in Git so you can commit the script on its own.
 
 ```bash
 mkdir -p exp/centroid/src exp/centroid/data
@@ -39,7 +41,7 @@ mkdir -p exp/centroid/src exp/centroid/data
 
 Save the two points in `exp/centroid/data/points.csv`.
 
-```csv title="exp/centroid/data/points.csv"
+```csv
 x,y,z
 0,1,2
 2,3,4
@@ -47,7 +49,7 @@ x,y,z
 
 Save this script as `exp/centroid/src/10-run.py`.
 
-```python title="exp/centroid/src/10-run.py"
+```python
 import polars as pl
 
 from liblaf import cherries
@@ -70,12 +72,13 @@ python exp/centroid/src/10-run.py
 
 The script writes the midpoint to `exp/centroid/data/centroid.csv`.
 
-```csv title="exp/centroid/data/centroid.csv"
+```csv
 x,y,z
 1.0,2.0,3.0
 ```
 
-Cherries also saved both CSV files. Find the ID with `cherries list` and
+Cherries also saved both CSV files under `cherries/` in your main Git
+worktree. From any linked worktree, find the ID with `cherries log` and
 use `cherries path RUN_ID` to locate the saved copies. Now [change one point
 and compare the two results](https://liblaf.github.io/cherries/tutorials/#move-one-point)
 or [adapt your own Python script](https://liblaf.github.io/cherries/how-to/record/).

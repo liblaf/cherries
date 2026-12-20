@@ -14,13 +14,9 @@ import pytest
 
 from liblaf.cherries._io import read_yaml, write_yaml
 from liblaf.cherries._restic import ResticStore
-from liblaf.cherries._storage import LocalStore
+from liblaf.cherries._storage import LocalStore, RunStatus
 
-from .conftest import make_run
-
-needs_restic = pytest.mark.skipif(
-    shutil.which("restic") is None, reason="restic is unavailable"
-)
+from .conftest import make_run, needs_restic
 
 
 @needs_restic
@@ -52,6 +48,9 @@ def test_restic_push_show_repush_and_gc(
 
     assert remote.show(saved.name)["description"] == "updated report"
     assert [m["id"] for m in remote.list_metadata(tags=["checked"])] == [saved.name]
+    assert [m["status"] for m in remote.list_metadata(status="ALL")] == [
+        RunStatus.FINISHED
+    ]
 
     # Dry-run GC keeps both snapshots; real GC collapses to the latest snapshot.
     remote.gc(dry_run=True)
@@ -147,11 +146,15 @@ def test_restic_pull_runs_supports_lineage_and_tags(
     r1 = "00000000-0000-7000-8000-000000000001"
     r2 = "00000000-0000-7000-8000-000000000002"
     r3 = "00000000-0000-7000-8000-000000000003"
-    make_run(local, r1, outputs={"mesh.vtu": mesh})
-    make_run(
-        local, r2, tags=["selected"], inputs={"mesh.vtu": mesh}, outputs={"out": b"ok"}
+    make_run(local, r1, inputs={"external": b"raw"}, outputs={"mesh.vtu": mesh})
+    source = f"{r1}/mesh.vtu"
+    consumer = make_run(
+        local, r2, tags=["selected"], inputs={source: mesh}, outputs={"out": b"ok"}
     )
-    make_run(local, r3, outputs={"unused": b"x"})
+    data = local.show(consumer)
+    data["artifacts"]["inputs"][source]["from_run"] = r1
+    write_yaml(consumer / "run.yaml", data)
+    make_run(local, r3, outputs={"mesh.vtu": mesh})
     for run_id in (r1, r2, r3):
         remote.push(local.get(run_id))
         local.get(run_id).remove()
@@ -167,6 +170,7 @@ def test_restic_pull_runs_supports_lineage_and_tags(
     monkeypatch.setattr(remote, "_run", traced)
     pulled = remote.pull_runs([r2], lineage=True, local=local)
     assert [p.name for p in pulled] == [r1, r2]
+    assert local.show(r2)["artifacts"]["inputs"][source]["from_run"] == r1
     assert local.find(r3) is None
     assert sum(1 for c in calls if c[0] == "snapshots") == 1
     assert sum(1 for c in calls if c[0] == "dump") == 0
@@ -179,9 +183,9 @@ def test_restic_pull_runs_supports_lineage_and_tags(
 
     # A corrupt local ancestor must not count as a successful lineage restore.
     local.remove(r2)
-    (local.get(r1).directory / "outputs/mesh.vtu").write_bytes(b"corrupt")
+    (local.get(r1).dir / "outputs/mesh.vtu").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="Artifact content mismatch"):
-        remote.pull_runs([r2], lineage=True, local=local)
+        list(remote.pull_runs([r2], lineage=True, local=local))
     assert local.find(r2) is None
 
     # With overwrite=True, both r1 and r2 are restored.
@@ -190,11 +194,35 @@ def test_restic_pull_runs_supports_lineage_and_tags(
     local.get(r1).verify()
 
     with pytest.raises(ValueError, match="Specify at least one"):
-        remote.pull_runs(local=local)
+        list(remote.pull_runs(local=local))
     with pytest.raises(ValueError, match="No runs matched"):
-        remote.pull_runs(tags=["missing"], local=local)
+        list(remote.pull_runs(tags=["missing"], local=local))
     with pytest.raises(FileNotFoundError, match="missing"):
-        remote.pull_runs(["missing"], lineage=True, local=local)
+        list(remote.pull_runs(["missing"], lineage=True, local=local))
+
+
+@needs_restic
+def test_unfinished_local_run_cannot_be_reused_or_replaced(
+    repo: Path, tmp_path: Path
+) -> None:
+    local = LocalStore(repo)
+    remote = ResticStore(tmp_path / "archive", local.project)
+    producer = make_run(local, "producer", outputs={"mesh": b"data"})
+    child = make_run(local, "child", inputs={"mesh": b"data"})
+    remote.push(local.get(producer))
+    remote.push(local.get(child))
+    local.remove(child)
+
+    pending = producer.rename(producer.with_suffix(".tmp"))
+    with pytest.raises(ValueError, match="Unfinished"):
+        remote.push(local.get("producer"))
+    with pytest.raises(ValueError, match="Unfinished"):
+        list(remote.pull_runs(["child"], lineage=True, local=local))
+    with pytest.raises(ValueError, match="Unfinished"):
+        remote.pull("producer", local, overwrite=True)
+    assert pending.exists()
+    assert not producer.exists()
+    assert not child.exists()
 
 
 def test_push_rejects_mismatched_project(
@@ -468,7 +496,9 @@ def test_restic_yaml_cache_and_concurrent_no_lock_dump(
 
     # Cold cache fetches concurrently with dump --no-lock and repopulates cache.
     calls.clear()
-    shutil.rmtree(remote._cache_dir())  # noqa: SLF001
+    cache_dir = remote._cache_dir()  # noqa: SLF001
+    assert cache_dir.parent.parts[-3:] == ("liblaf", "cherries", "restic")
+    shutil.rmtree(cache_dir)
     assert [m["id"] for m in remote.lineage([r2])] == [r2, r1]
     dump_calls = [c for c in calls if c[0] == "dump"]
     assert len(dump_calls) == 3
@@ -528,8 +558,12 @@ def test_remote_rejects_unfinished_and_breaks_timestamp_ties_deterministically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ResticStore(tmp_path / "archive", "study")
-    with pytest.raises(ValueError, match="--unfinished"):
-        store.list_metadata(unfinished=True)
+    for status in (RunStatus.RUNNING, RunStatus.FAILED):
+        with pytest.raises(ValueError, match="only available for local"):
+            store.list_metadata(status=status)
+    bad_status: Any = "INVALID"
+    with pytest.raises(ValueError, match="Invalid status filter"):
+        store.list_metadata(status=bad_status)
 
     tied = [
         {
@@ -579,7 +613,7 @@ def test_pull_rejects_broken_symlink_conflict_without_overwrite(
 
 
 @needs_restic
-def test_pull_runs_fails_fast_on_existing_seed_before_restoring_ancestors(
+def test_pull_runs_lineage_reuses_verified_seed_and_preserves_local_reports(
     repo: Path, tmp_path: Path
 ) -> None:
     local = LocalStore(repo)
@@ -588,13 +622,40 @@ def test_pull_runs_fails_fast_on_existing_seed_before_restoring_ancestors(
     r1 = "00000000-0000-7000-8000-000000000101"
     r2 = "00000000-0000-7000-8000-000000000102"
     make_run(local, r1, outputs={"mesh.vtu": shared})
-    make_run(local, r2, inputs={"mesh.vtu": shared}, outputs={"out.txt": b"done"})
+    make_run(
+        local,
+        r2,
+        tags=["reviewed"],
+        inputs={"mesh.vtu": shared},
+        outputs={"out.txt": b"done"},
+    )
     remote.push(local.get(r1))
     remote.push(local.get(r2))
 
-    # Delete ancestor r1 locally while keeping seed r2 locally.
+    # Delete ancestor r1 locally while adding a local-only report to r2.
     local.get(r1).remove()
+    report = tmp_path / "README.md"
+    report.write_text("# Local notes\n")
+    local.get(r2).add(report, "README.md")
+
+    # Non-lineage pull still treats an existing target as a conflict.
     with pytest.raises(FileExistsError):
-        remote.pull_runs([r2], local=local, lineage=True, overwrite=False)
-    # Failing on r2 must not leave r1 half-restored.
-    assert [r.id for r in local.runs()] == [r2]
+        list(remote.pull_runs(tags=["reviewed"], local=local, lineage=False))
+    with pytest.raises(ValueError, match="No runs matched"):
+        list(remote.pull_runs([r2], tags=["missing"], local=local, lineage=True))
+
+    # Lineage pull reuses verified r2 (preserving its report) and restores only r1.
+    restored = list(remote.pull_runs([r2], local=local, lineage=True, overwrite=False))
+    assert [path.name for path in restored] == [r1]
+    assert (local.get(r2).dir / "README.md").read_text() == "# Local notes\n"
+    assert sorted(r.id for r in local.runs()) == [r1, r2]
+
+    # A second lineage pull with everything present is a verified no-op.
+    assert list(remote.pull_runs([r2], local=local, lineage=True)) == []
+
+    # A damaged local seed stops before restoring missing ancestors.
+    local.get(r1).remove()
+    (local.get(r2).dir / "outputs/out.txt").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Artifact content mismatch"):
+        list(remote.pull_runs([r2], local=local, lineage=True, overwrite=False))
+    assert local.find(r1) is None

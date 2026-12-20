@@ -16,11 +16,11 @@ nav = [
     { "Preview cleanup" = "how-to/cleanup.md" },
   ] },
   { "Reference" = [
-    { "CLI" = "design/cherries/cli.md" },
+    { "CLI" = "reference/cli.md" },
     { "Configuration" = "reference/configuration.md" },
     { "Run format" = "reference/run-format.md" },
   ] },
-  { "Explanation" = "design/cherries/storage.md" },
+  { "Explanation" = "explanation/storage.md" },
 ]
 repo_url = "https://github.com/liblaf/cherries"
 site_author = "liblaf"
@@ -50,19 +50,15 @@ extensions = [
   { griffe_fieldz = { include_inherited = true } },
 ]
 find_stubs_package = true
-show_inheritance_diagram = true
 # Headings
 show_symbol_type_heading = true
 show_symbol_type_toc = true
 # Members
-inherited_members = true
-filters = "public"
-summary = true
+filters = ["!^_"]
 # Docstrings
 docstring_section_style = "list"
 relative_crossrefs = true
 scoped_crossrefs = true
-show_if_no_docstring = true
 # Signatures
 modernize_annotations = true
 overloads_only = true

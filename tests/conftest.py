@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,15 @@ import pytest
 
 from liblaf.cherries._io import run_directory, write_yaml
 from liblaf.cherries._storage import LocalStore
+
+needs_restic = pytest.mark.skipif(
+    shutil.which("restic") is None, reason="restic is unavailable"
+)
+
+
+def python_env() -> dict[str, str]:
+    source = Path(__file__).resolve().parents[1] / "src"
+    return {**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"}
 
 
 def git(repo: Path, *args: str) -> str:
@@ -60,20 +70,27 @@ def execute(
     *,
     args: tuple[str, ...] | list[str] = (),
     check: bool = True,
+    entry_rel: str = "exp/2026/11/15/example/src/10-run.py",
+    cwd: Path | None = None,
+    timeout: int = 30,
 ) -> subprocess.CompletedProcess[str]:
-    entry = repo / "exp/2026/11/15/example/src/10-run.py"
+    entry = repo / entry_rel
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text(body)
-    source = Path(__file__).resolve().parents[1] / "src"
-    return subprocess.run(
+    result = subprocess.run(
         [sys.executable, str(entry), *args],
-        cwd=repo.parent,
+        cwd=repo.parent if cwd is None else cwd,
         capture_output=True,
         text=True,
-        check=check,
-        timeout=30,
-        env={**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"},
+        check=False,
+        timeout=timeout,
+        env=python_env(),
     )
+    if check and result.returncode:
+        pytest.fail(
+            f"{entry} exited with {result.returncode}\n{result.stdout}{result.stderr}"
+        )
+    return result
 
 
 @pytest.fixture
@@ -141,9 +158,7 @@ def make_run(
                 "start": start_time,
                 "end": None if unfinished else start_time,
             },
-            "source": None
-            if unfinished
-            else {
+            "source": {
                 "entry": "exp/2026/11/15/example/src/10-run.py",
                 "base": "a" * 40,
                 "head": "a" * 40,

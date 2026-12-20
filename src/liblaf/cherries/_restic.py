@@ -1,5 +1,4 @@
 # Copyright (c) 2026 liblaf
-# ruff: noqa: EM101, EM102, TRY003
 """Thin Restic archive adapter: one tagged snapshot per archived run."""
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -20,20 +19,28 @@ from pathlib import Path
 from typing import Any
 
 from ._io import (
+    RunMeta,
     atomic_bytes,
-    is_valid_run_id,
+    is_safe_name,
     load_yaml,
     lock_run,
+    prune_empty_parents,
     run_directory,
     validate_metadata,
 )
 from ._storage import (
     LocalStore,
     Run,
+    RunStatus,
+    StatusFilter,
+    lineage_records,
     matches_filters,
     plan_prune,
-    prune_empty,
+    read_run_metadata,
+    require_finished,
+    resolve_lineage,
     select_ids,
+    verify_run,
 )
 
 _HOST = "cherries"
@@ -51,13 +58,22 @@ _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
 _DUMP_WORKERS = 8
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_RENAMEAT2 = _LIBC.renameat2
+_RENAMEAT2.argtypes = [
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_uint,
+]
+_RENAMEAT2.restype = ctypes.c_int
 
 
 def _install_restore(staged: Path, destination: Path, *, replace: bool) -> None:
     """Publish on Linux in one step, leaving the old copy in the staging area."""
     flags = _RENAME_EXCHANGE if replace else _RENAME_NOREPLACE
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(
+    if _RENAMEAT2(
         _AT_FDCWD, os.fsencode(staged), _AT_FDCWD, os.fsencode(destination), flags
     ):
         code = ctypes.get_errno()
@@ -161,8 +177,8 @@ class ResticStore:
         *,
         password_file: Path | None = None,
     ) -> None:
-        raw = str(repository)
-        if not raw.strip():
+        raw = str(repository).strip()
+        if not raw:
             raise ValueError("Restic repository must not be empty")
         self.repository = (
             str(Path(raw).expanduser().resolve()) if is_local_repository(raw) else raw
@@ -196,10 +212,10 @@ class ResticStore:
         xdg = os.environ.get("XDG_CACHE_HOME")
         base = Path(xdg) if xdg else Path.home() / ".cache"
         repo_key = hashlib.sha256(self.repository.encode("utf-8")).hexdigest()[:16]
-        return base / "cherries" / "restic" / repo_key
+        return base / "liblaf" / "cherries" / "restic" / repo_key
 
     def _cache_path(self, snapshot_id: str) -> Path | None:
-        if not is_valid_run_id(snapshot_id):
+        if not is_safe_name(snapshot_id):
             return None
         return self._cache_dir() / f"{snapshot_id}.yaml"
 
@@ -334,20 +350,22 @@ class ResticStore:
 
     def push(self, run: Run) -> str:
         """Archive a completed local run as one tagged Restic snapshot."""
-        if run.directory.suffix == ".tmp":
-            raise ValueError(f"Cannot push unfinished run: {run.directory}")
-        if Path(self.repository).is_relative_to(run.directory):
+        require_finished(run.dir)
+        if is_local_repository(self.repository) and Path(
+            self.repository
+        ).is_relative_to(run.dir):
             raise ValueError("Cannot archive a run inside its own directory")
-        with lock_run(run.directory):
-            meta = run.verify()
-            project = _validate_tag("project", meta.project)
+        with lock_run(run.dir):
+            run.verify()
+            raw_yaml = (run.dir / "run.yaml").read_bytes()
+            data = load_yaml(raw_yaml.decode("utf-8"), run.dir / "run.yaml")
+            project = _validate_tag("project", data["project"])
             if self.project is not None and self.project != project:
                 raise ValueError(
                     f"Run project {project!r} does not match {self.project!r}"
                 )
-            raw_yaml = (run.directory / "run.yaml").read_bytes()
             snapshot_id = self._backup(
-                run.directory, project, _validate_tag("run", meta.id)
+                run.dir, project, _validate_tag("run", data["id"])
             )
             self._cache_yaml(snapshot_id, raw_yaml)
             return snapshot_id
@@ -396,8 +414,10 @@ class ResticStore:
     ) -> Path:
         existing = local.find(snap.run_id)
         destination = run_directory(local.runs_dir, snap.run_id, data["time"]["start"])
-        if existing is not None and not overwrite:
-            raise FileExistsError(existing)
+        if existing is not None:
+            require_finished(existing)
+            if not overwrite:
+                raise FileExistsError(existing)
         dangling = destination.is_symlink() and not destination.exists()
         replace = overwrite and (existing == destination or dangling)
         if not replace and os.path.lexists(destination):
@@ -411,7 +431,7 @@ class ResticStore:
                 ) as temp_dir,
             ):
                 if existing is not None:
-                    current = Run(existing, local).metadata
+                    current = read_run_metadata(existing)
                     if (
                         current["id"] != snap.run_id
                         or current["project"] != snap.project
@@ -421,7 +441,7 @@ class ResticStore:
                         )
                 staged = Path(temp_dir) / snap.run_id
                 self._run("restore", snap.snapshot_id, "--target", str(staged))
-                meta = Run(staged, local).verify(check_path=False)
+                meta = verify_run(staged, local.runs_dir, check_path=False)
                 if (
                     meta.project != snap.project
                     or meta.time.start != data["time"]["start"]
@@ -430,10 +450,10 @@ class ResticStore:
                 _install_restore(staged, destination, replace=replace)
                 if existing is not None and existing != destination:
                     shutil.rmtree(existing)
-                    prune_empty(existing.parent, local.root)
+                    prune_empty_parents(existing.parent, local.root)
         finally:
             if not os.path.lexists(destination):
-                prune_empty(destination.parent, local.root)
+                prune_empty_parents(destination.parent, local.root)
         return destination
 
     def pull(self, run_id: str, local: LocalStore, *, overwrite: bool = False) -> Path:
@@ -451,41 +471,37 @@ class ResticStore:
         lineage: bool = False,
         local: LocalStore,
         overwrite: bool = False,
-    ) -> list[Path]:
-        """Restore one or more remote runs, optionally with tags and upstream lineage."""
+    ) -> Iterator[Path]:
+        """Yield each installed run immediately, including before a later failure."""
         if not runs and not tags:
             raise ValueError("Specify at least one run or --tag")
         if not tags and not lineage:
-            return [
-                self.pull(run_id, local, overwrite=overwrite)
-                for run_id in dict.fromkeys(runs)
-            ]
+            for run_id in dict.fromkeys(runs):
+                yield self.pull(run_id, local, overwrite=overwrite)
+            return
         metadata, latest, _ = self._all_metadata()
-        selected, seeds = select_ids(metadata, list(runs), tags, lineage=lineage)
+        seeds = select_ids(metadata, runs, tags)
+        selected = resolve_lineage(metadata, seeds) if lineage else seeds
         if not overwrite:
-            for run_id in sorted(seeds):
+            for run_id in sorted(selected):
                 existing = local.find(run_id)
-                if existing is not None:
+                if existing is None:
+                    continue
+                if not lineage:
                     raise FileExistsError(existing)
-        if lineage and not overwrite:
-            for run_id in sorted(selected - seeds):
-                existing = local.find(run_id)
-                if existing is not None:
-                    meta = Run(existing, local).verify()
-                    if (
-                        meta.project != latest[run_id].project
-                        or meta.artifacts.model_dump() != metadata[run_id]["artifacts"]
-                    ):
-                        raise ValueError(
-                            f"Local dependency differs from archive: {run_id}"
-                        )
-                    selected.remove(run_id)
-        return [
-            self._pull_snapshot(
+                require_finished(existing)
+                meta = verify_run(existing, local.runs_dir)
+                expected = RunMeta.model_validate(metadata[run_id])
+                if (
+                    meta.project != latest[run_id].project
+                    or meta.artifacts != expected.artifacts
+                ):
+                    raise ValueError(f"Local run differs from archive: {run_id}")
+                selected.remove(run_id)
+        for run_id in sorted(selected):
+            yield self._pull_snapshot(
                 latest[run_id], metadata[run_id], local, overwrite=overwrite
             )
-            for run_id in sorted(selected)
-        ]
 
     def list_metadata(
         self,
@@ -494,10 +510,12 @@ class ResticStore:
         params: Sequence[tuple[str, Any]] = (),
         search: str | None = None,
         limit: int = 20,
-        unfinished: bool = False,
+        status: StatusFilter = RunStatus.FINISHED,
     ) -> list[dict[str, Any]]:
-        if unfinished:
-            raise ValueError("--unfinished is only available for local runs")
+        if status not in (*RunStatus, "ALL"):
+            raise ValueError(f"Invalid status filter: {status!r}")
+        if status in (RunStatus.RUNNING, RunStatus.FAILED):
+            raise ValueError(f"--status {status} is only available for local runs")
         if limit < 0:
             raise ValueError("limit must be non-negative")
         if limit == 0:
@@ -511,7 +529,7 @@ class ResticStore:
             for snap in chunk:
                 data = by_id[snap.snapshot_id]
                 if matches_filters(data, tags=tags, params=params, search=search):
-                    matches.append(data)
+                    matches.append({**data, "status": RunStatus.FINISHED})
                     if len(matches) >= limit:
                         return matches
         return matches
@@ -537,8 +555,7 @@ class ResticStore:
         self, runs: Sequence[str] = (), *, tags: Sequence[str] = ()
     ) -> list[dict[str, Any]]:
         metadata, _, _ = self._all_metadata()
-        keep, _ = plan_prune(metadata, list(runs), tags, require_seeds=False)
-        return [metadata[rid] for rid in keep]
+        return lineage_records(metadata, runs, tags)
 
     def prune(
         self,
@@ -548,7 +565,7 @@ class ResticStore:
         dry_run: bool = False,
     ) -> dict[str, list[str]]:
         metadata, _, all_snaps = self._all_metadata()
-        keep, drop = plan_prune(metadata, list(runs), tags)
+        keep, drop = plan_prune(metadata, runs, tags)
         drop_snaps = [s.snapshot_id for rid in drop for s in all_snaps[rid]]
         if not dry_run and drop_snaps:
             self._run("forget", "--prune", *drop_snaps)

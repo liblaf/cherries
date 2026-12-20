@@ -106,7 +106,7 @@ extend = ".config/ruff.toml"
 
 [tool.ruff.lint]
 extend-select = ["A", "SLF001"]
-ignore = ["PLR2004", "S101"]
+ignore = ["EM101", "EM102", "PLR2004", "S101", "TRY003"]
 
 # ref: <https://docs.astral.sh/ty/coming-from-mypy-or-pyright/#recommended-configuration>
 [tool.ty.analysis]

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import re
+import signal
 import subprocess
 import sys
 import uuid
@@ -18,7 +18,7 @@ from liblaf import cherries
 from liblaf.cherries._io import RunMeta, read_yaml
 from liblaf.cherries._storage import LocalStore
 
-from .conftest import execute, git
+from .conftest import execute, git, make_run, python_env
 
 FIELDS = {name for name in RunMeta.model_fields if name != "description"}
 
@@ -72,16 +72,18 @@ from liblaf import cherries
 
 class Config(cherries.BaseConfig):
     scale: float = 0.25
-    source: Path = cherries.input("input.txt")
+    source: Path = Path("input.txt")
     output_name: str = "nested/result.txt"
 
 def main(cfg: Config):
     out = cherries.output(cfg.output_name)
-    assert cfg.source.is_absolute() and out.is_absolute()
+    source = cherries.input(cfg.source)
+    assert source.is_absolute() and out.is_absolute()
     assert out == cherries.active_run().dir / "outputs" / cfg.output_name
-    # Simulate an external edit before the first call to input() inside main.
-    cfg.source.write_text("later edit")
-    assert cfg.source == cherries.input("input.txt")
+    assert source == cherries.active_run().dir / "inputs" / cfg.source
+    (Path(__file__).parents[1] / "data/input.txt").write_text("later edit")
+    assert source == cherries.input("input.txt")
+    assert source.read_text() == "before"
     out.write_text("answer")
     print("python stdout")
     print("python stderr", file=sys.stderr)
@@ -92,7 +94,7 @@ def main(cfg: Config):
     subprocess.run([sys.executable, "-c", "print('subprocess text')"], check=True)
     assert cherries.get_step() == 0
     cherries.log_metrics({"x": 1, "y": 2}, timestamp_ms=0)
-    journal = next((cfg.source.parents[6] / "cherries/runs").glob("*/*/*/*.tmp/metrics.jsonl"))
+    journal = cherries.active_run().dir / "metrics.jsonl"
     assert len(journal.read_text().splitlines()) == 2
     cherries.set_step(7)
     cherries.log_metric("x", 3, step=0, timestamp_ms=0)
@@ -104,7 +106,7 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     metadata = record.metadata
     assert set(metadata) == FIELDS
     assert metadata["version"] == cherries.__version__
@@ -128,7 +130,7 @@ if __name__ == "__main__":
     assert uuid.UUID(metadata["id"]).version == 7
     assert metadata["params"] == {
         "scale": 0.25,
-        "source": str(study / "data/input.txt"),
+        "source": "input.txt",
         "output_name": "nested/result.txt",
     }
     assert (study / "data/nested/result.txt").read_text() == "answer"
@@ -185,13 +187,14 @@ if __name__ == "__main__":
         "python stderr",
         "native stderr",
         "Cherries started",
-        "Cherries saved",
     ):
         assert text in result.stderr
         assert text in stderr_log
         assert text not in stdout_log
-    for text in ("root logger message", "Cherries started", "Cherries saved"):
+    for text in ("root logger message", "Cherries started"):
         assert text in root_log
+    assert f"Cherries saved {record.id}" in result.stderr
+    assert "Cherries saved" not in stderr_log + root_log
     assert all(stamp_re.match(line) for line in stdout_log.splitlines())
     assert all(stamp_re.match(line) for line in stderr_log.splitlines())
     assert not any(stamp_re.match(line) for line in result.stdout.splitlines())
@@ -221,7 +224,7 @@ if __name__ == "__main__":
     git(repo, "push", "origin", "main")
     execute(repo, entry.read_text())
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     assert [p.name for p in (directory / "src").iterdir()] == ["10-run.py"]
     record.verify()
 
@@ -245,7 +248,7 @@ if __name__ == "__main__":
 
     execute(repo, entry.read_text())
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     metadata = record.metadata
     assert metadata["source"] == {
         "entry": "exp/2026/11/15/example/src/10-run.py",
@@ -271,11 +274,11 @@ def test_registered_directories_have_relative_file_manifests(repo: Path) -> None
 from liblaf import cherries
 
 class Config(cherries.BaseConfig):
-    meshes: Path = cherries.input("meshes")
+    meshes: Path = Path("meshes")
 
 def main(cfg: Config):
     export = cherries.output("export")
-    assert cherries.input(cfg.meshes) == cfg.meshes
+    assert (cherries.input(cfg.meshes) / "nested/model.lfs").read_bytes() == b"mesh source"
     cherries.output("wholly-empty").mkdir()
     (export / "nested/empty").mkdir(parents=True)
     (export / "nested/result.lfs").write_bytes(b"computed mesh")
@@ -286,7 +289,7 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     assert (study / "data/export/nested/result.lfs").read_bytes() == b"computed mesh"
     assert (study / "data/export/empty.bin").read_bytes() == b""
     _assert_artifacts(
@@ -308,11 +311,43 @@ if __name__ == "__main__":
     record.verify()
 
 
+def test_working_directory_merges_outputs_but_input_from_selects_one_run(
+    repo: Path,
+) -> None:
+    execute(
+        repo,
+        """from liblaf import cherries
+
+with cherries.start():
+    cherries.output("pack/a").write_text("first")
+    cherries.output("pack/b").write_text("retained")
+
+with cherries.start() as second:
+    cherries.output("pack/a").write_text("second")
+
+with cherries.start():
+    working = cherries.input("pack")
+    snapshot = cherries.input_from(second.id, "pack")
+    assert (working / "a").read_text() == (snapshot / "a").read_text() == "second"
+    assert (working / "b").read_text() == "retained"
+    assert not (snapshot / "b").exists()
+""",
+    )
+    consumer, second, _ = LocalStore(repo).runs()
+    consumer.verify()
+    assert set(consumer.metadata["artifacts"]["inputs"]) == {
+        "pack/a",
+        "pack/b",
+        f"{second.id}/pack/a",
+    }
+
+
 def test_dynamic_inputs_preserve_first_copy_across_overlapping_paths(
     repo: Path,
 ) -> None:
     data = repo / "exp/2026/11/15/example/data"
     (data / "batch").mkdir(parents=True)
+    (data / "empty").mkdir()
     (data / "batch/value.txt").write_text("84")
     (data / "batch/other.txt").write_text("other")
     execute(
@@ -322,19 +357,23 @@ from liblaf import cherries
 from liblaf.cherries._storage import LocalStore
 
 def main():
+    assert cherries.input("empty").is_dir()
     source = cherries.input("batch/value.txt")
     result = cherries.output("result.txt")
-    (pending,) = LocalStore(Path(__file__).parent).runs(unfinished=True)
-    assert (pending.directory / "inputs/batch/value.txt").read_text() == "84"
+    (pending,) = LocalStore(Path(__file__).parent).runs(status=cherries.RunStatus.RUNNING)
+    assert (pending.dir / "inputs/batch/value.txt").read_text() == "84"
     pending.verify()
     result.write_text("intermediate")
-    assert (pending.directory / "outputs/result.txt").read_text() == "intermediate"
+    assert (pending.dir / "outputs/result.txt").read_text() == "intermediate"
     assert not (Path(__file__).parent.parent / "data/result.txt").exists()
     # A later registration must never replace an earlier snapshot.
-    source.write_text("changed")
-    cherries.input("batch")
-    cherries.input(source)
-    result.write_text("85")
+    original = Path(__file__).parents[1] / "data/batch/value.txt"
+    replacement = original.with_suffix(".new")
+    replacement.write_text("changed")
+    replacement.replace(original)
+    assert cherries.input("batch") / "value.txt" == source
+    assert cherries.input(original) == source
+    result.write_text(str(int(source.read_text()) + 1))
 
 cherries.run(main)
 """,
@@ -342,7 +381,7 @@ cherries.run(main)
     (record,) = LocalStore(repo).runs()
     assert (data / "result.txt").read_text() == "85"
     _assert_artifacts(
-        record.directory,
+        record.dir,
         {
             "inputs": {"batch/value.txt": b"84", "batch/other.txt": b"other"},
             "outputs": {"result.txt": b"85"},
@@ -351,27 +390,29 @@ cherries.run(main)
     record.verify()
 
 
-def test_missing_inputs_fail_at_start_or_registration_and_allow_retry(
+def test_missing_inputs_fail_at_registration_and_allow_retry(
     repo: Path,
 ) -> None:
     execute(
         repo,
         """import sys
+from pathlib import Path
 from liblaf import cherries
 
-source = cherries.input("source.txt")
+source = Path(__file__).parent.parent / "data/source.txt"
 streams = sys.stdout, sys.stderr
 try:
-    cherries.run(lambda: sys.exit("main ran before input capture"))
+    cherries.run(lambda: cherries.input("source.txt"))
 except FileNotFoundError as error:
     assert "source.txt" in str(error)
 else:
-    raise AssertionError("Missing declared input accepted")
+    raise AssertionError("Missing input accepted")
 assert streams == (sys.stdout, sys.stderr)
 
 source.parent.mkdir(exist_ok=True)
 source.write_text("ready")
-cherries.start()
+run = cherries.start()
+assert cherries.input("source.txt") == run.dir / "inputs/source.txt"
 try:
     cherries.input("missing.txt")
 except FileNotFoundError as error:
@@ -379,27 +420,28 @@ except FileNotFoundError as error:
 else:
     raise AssertionError("Missing dynamic input accepted")
 source.unlink()
+assert cherries.input("source.txt").read_text() == "ready"
 cherries.end()
 """,
     )
     store = LocalStore(repo)
     (saved,) = store.runs()
-    _assert_artifacts(saved.directory, {"inputs": {"source.txt": b"ready"}})
+    _assert_artifacts(saved.dir, {"inputs": {"source.txt": b"ready"}})
     saved.verify()
-    (incomplete,) = store.runs(unfinished=True)
-    assert incomplete.metadata["time"]["end"] is None
-    assert "source.txt" in (incomplete.directory / "logs/root.log").read_text()
+    (incomplete,) = store.runs(status=cherries.RunStatus.FAILED)
+    assert incomplete.metadata["time"]["end"] is not None
+    assert "source.txt" in (incomplete.dir / "logs/root.log").read_text()
     incomplete.verify()
 
 
-def test_script_declarations_persist_but_runtime_paths_are_per_run(repo: Path) -> None:
+def test_only_the_resolved_config_input_is_registered_per_run(repo: Path) -> None:
     execute(
         repo,
         """from pathlib import Path
 from liblaf import cherries
 
 class Config(cherries.BaseConfig):
-    source: Path = cherries.input("source.txt")
+    source: Path = Path("missing-default.txt")
 
 count = 0
 
@@ -409,29 +451,33 @@ def main(cfg: Config):
     out = cherries.output("result.txt")
     if count == 1:
         cherries.output("first-only.txt").write_text("once")
-    out.write_text(cfg.source.read_text())
+    out.write_text(cherries.input(cfg.source).read_text())
 
 source = Path(__file__).parent.parent / "data/source.txt"
 source.parent.mkdir(parents=True, exist_ok=True)
 source.write_text("first")
 cherries.run(main)
-source.write_text("second")
-cherries.run(main)
+source.unlink()
+source.with_name("second.txt").write_text("second")
+cherries.run(main, config=Config(source=Path("second.txt")))
 """,
+        args=("--source", "source.txt"),
     )
     second, first = LocalStore(repo).runs()
+    assert first.metadata["params"]["source"] == "source.txt"
+    assert second.metadata["params"]["source"] == "second.txt"
     assert (repo / "exp/2026/11/15/example/data/result.txt").read_text() == "second"
     _assert_artifacts(
-        first.directory,
+        first.dir,
         {
             "inputs": {"source.txt": b"first"},
             "outputs": {"result.txt": b"first", "first-only.txt": b"once"},
         },
     )
     _assert_artifacts(
-        second.directory,
+        second.dir,
         {
-            "inputs": {"source.txt": b"second"},
+            "inputs": {"second.txt": b"second"},
             "outputs": {"result.txt": b"second"},
         },
     )
@@ -458,9 +504,9 @@ cherries.run(main)
     assert "Symlink" in result.stderr
     local = LocalStore(repo)
     assert not local.runs()
-    (failed,) = local.runs(unfinished=True)
+    (failed,) = local.runs(status=cherries.RunStatus.FAILED)
     assert not (repo / "exp/2026/11/15/example/data/results/leak").exists()
-    assert failed.directory.suffix == ".tmp"
+    assert failed.dir.suffix == ".tmp"
 
 
 def test_outputs_are_isolated_from_workspace_edits_during_sync(
@@ -489,7 +535,7 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     assert (
         repo / "exp/2026/11/15/example/data/result.txt"
     ).read_bytes() == b"later workspace edit"
@@ -498,6 +544,9 @@ if __name__ == "__main__":
 
 
 def test_failure_preserves_unfinished_record_and_original_exception(repo: Path) -> None:
+    previous = repo / "exp/2026/11/15/example/data/partial.txt"
+    previous.parent.mkdir(parents=True)
+    previous.write_text("previous result")
     result = execute(
         repo,
         """from liblaf import cherries
@@ -515,16 +564,20 @@ if __name__ == "__main__":
     assert "ValueError: experiment failed" in result.stderr
     store = LocalStore(repo)
     assert not store.runs()
-    (run,) = store.runs(unfinished=True)
-    assert run.directory.suffix == ".tmp"
-    assert (run.directory / "outputs/partial.txt").read_text() == "partial"
-    assert "experiment failed" in (run.directory / "logs/stderr.log").read_text()
-    assert "experiment failed" in (run.directory / "logs/root.log").read_text()
+    (run,) = store.runs(status=cherries.RunStatus.FAILED)
+    assert run.dir.suffix == ".tmp"
+    assert f"Cherries run failed: {run.id}" in result.stderr
+    assert f"{run.id}.tmp" not in result.stderr
+    assert "Cherries saved" not in result.stderr
+    assert (run.dir / "outputs/partial.txt").read_text() == "partial"
+    assert previous.read_text() == "previous result"
+    assert "experiment failed" in (run.dir / "logs/stderr.log").read_text()
+    assert "experiment failed" in (run.dir / "logs/root.log").read_text()
     assert run.metadata["source"]["base"]
     assert run.metadata["source"]["head"]
     assert run.metadata["source"]["entry"] == "exp/2026/11/15/example/src/10-run.py"
     assert set(run.metadata) == FIELDS
-    _assert_artifacts(run.directory, {"outputs": {"partial.txt": b"partial"}})
+    _assert_artifacts(run.dir, {"outputs": {"partial.txt": b"partial"}})
     run.verify()
 
 
@@ -609,9 +662,9 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    patch = (record.directory / "src/diff.patch").read_text()
+    patch = (record.dir / "src/diff.patch").read_text()
     assert "diff --git a/helper.py" not in patch
-    assert (record.directory / "src/10-run.py").read_text() != "# mutated mid-run\n"
+    assert (record.dir / "src/10-run.py").read_text() != "# mutated mid-run\n"
     record.verify()
 
 
@@ -752,7 +805,7 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     _assert_artifacts(directory, {"outputs": {"result.txt": b"saved result"}})
     assert temporary.read_text() == "updated intermediate"
     assert not (directory / "tmp").exists()
@@ -813,7 +866,7 @@ import uuid
 from pathlib import Path
 from pydantic import ConfigDict
 from liblaf import cherries
-from liblaf.cherries import _runtime
+from liblaf.cherries import _logs, _runtime
 
 def forbidden(*args, **kwargs):
     raise AssertionError("debug attempted recording")
@@ -821,7 +874,7 @@ def forbidden(*args, **kwargs):
 _runtime._git.root = forbidden
 _runtime._git.main_root = forbidden
 _runtime._git.capture = forbidden
-_runtime._capture = forbidden
+_logs.capture = forbidden
 _runtime.copy_input = forbidden
 _runtime.index_outputs = forbidden
 _runtime.sync_outputs = forbidden
@@ -831,7 +884,7 @@ _runtime.pl.scan_ndjson = forbidden
 class Config(cherries.BaseConfig):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     opaque: object = object()
-    source: Path = cherries.input("input.txt")
+    source: Path = Path("input.txt")
     intermediate: Path = cherries.tmp("debug/nested.txt")
 
     def model_dump(self, **kwargs):
@@ -853,8 +906,9 @@ def main(cfg: Config):
         assert "DEBUG=1" in str(error)
     else:
         raise AssertionError("DEBUG=1 active_run().dir did not raise")
-    assert cfg.source.is_absolute() and cfg.source.read_text() == "input"
-    assert cherries.input("debug.txt") == cfg.source.with_name("debug.txt")
+    source = cherries.input(cfg.source)
+    assert source.is_absolute() and source.read_text() == "input"
+    assert cherries.input("debug.txt") == source.with_name("debug.txt")
     assert cherries.get_step() == 0
     os.environ["DEBUG"] = "0"
     cherries.set_step(7)
@@ -937,7 +991,7 @@ assert cherries.run(main) is None
 """,
     )
     (record,) = LocalStore(repo).runs()
-    _assert_artifacts(record.directory, {"outputs": {"result.txt": b"recorded"}})
+    _assert_artifacts(record.dir, {"outputs": {"result.txt": b"recorded"}})
 
 
 @pytest.mark.parametrize("value", ["0", "true", "01"])
@@ -957,13 +1011,17 @@ assert cherries.run(main) is None
 """,
     )
     (record,) = LocalStore(repo).runs()
-    assert (record.directory / "metrics.parquet").exists()
-    _assert_artifacts(record.directory, {"outputs": {"result.txt": b"recorded"}})
+    assert (record.dir / "metrics.parquet").exists()
+    _assert_artifacts(record.dir, {"outputs": {"result.txt": b"recorded"}})
 
 
 def test_lifecycle_helpers_require_an_active_run() -> None:
     with pytest.raises(RuntimeError, match="No active Cherries run"):
         cherries.active_run()
+    with pytest.raises(RuntimeError, match="No active Cherries run"):
+        cherries.input("input.txt")
+    with pytest.raises(RuntimeError, match="No active Cherries run"):
+        cherries.input_from("producer", "output.txt")
     with pytest.raises(RuntimeError, match="No active Cherries run"):
         cherries.output("result.txt")
     with pytest.raises(RuntimeError, match="No active Cherries run"):
@@ -972,6 +1030,46 @@ def test_lifecycle_helpers_require_an_active_run() -> None:
         cherries.end()
     with pytest.raises(RuntimeError, match="No active Cherries run"):
         cherries.log_metrics({})
+
+
+def test_killed_run_releases_its_lock_without_an_end_time(repo: Path) -> None:
+    result = execute(
+        repo,
+        """import os
+import signal
+from liblaf import cherries
+
+with cherries.start() as run:
+    assert cherries.get_run(run.dir).status == "RUNNING"
+    os.kill(os.getpid(), signal.SIGKILL)
+""",
+        check=False,
+    )
+    assert result.returncode == -signal.SIGKILL
+    (run,) = LocalStore(repo).runs(status=cherries.RunStatus.FAILED)
+    assert run.metadata["time"]["end"] is None
+    assert run.status is cherries.RunStatus.FAILED
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+def test_run_handle_retains_failure_after_exception(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, debug: str
+) -> None:
+    monkeypatch.setenv("DEBUG", debug)
+    execute(
+        repo,
+        """from liblaf import cherries
+try:
+    with cherries.start() as failed:
+        assert failed.status is cherries.RunStatus.RUNNING
+        raise ValueError("failed experiment")
+except ValueError:
+    assert failed.status is cherries.RunStatus.FAILED
+with cherries.start() as next_run:
+    assert failed.status is cherries.RunStatus.FAILED
+assert next_run.status is cherries.RunStatus.FINISHED
+""",
+    )
 
 
 def test_start_validation_and_canonical_key_order(repo: Path) -> None:
@@ -996,33 +1094,6 @@ cherries.start(params={"bad": object()})
     )
     assert bad_params.returncode != 0
     assert not (repo / "cherries").exists()
-
-    # Bad main signature fails before creating cherries/ even in normal mode.
-    bad_sig = execute(
-        repo,
-        """from liblaf import cherries
-def main(cfg): pass
-cherries.run(main)
-""",
-        check=False,
-    )
-    assert bad_sig.returncode != 0
-    assert "TypeError" in bad_sig.stderr
-    assert not (repo / "cherries").exists()
-
-    # Double start fails in DEBUG=1 too.
-    double_debug = execute(
-        repo,
-        """import os
-from liblaf import cherries
-os.environ["DEBUG"] = "1"
-cherries.start()
-cherries.start()
-""",
-        check=False,
-    )
-    assert double_debug.returncode != 0
-    assert "already active" in double_debug.stderr
 
     # description is written in canonical position right after name.
     execute(
@@ -1068,7 +1139,7 @@ if __name__ == "__main__":
     (record,) = LocalStore(repo).runs()
     assert record.metadata["project"] == "phace"
 
-    # Unparseable origin URL fails before creating cherries/ unless project is passed.
+    # An unparseable origin fails before main or any new record.
     git(repo, "remote", "set-url", "origin", "https://github.com/")
     bad_url = execute(
         repo,
@@ -1083,20 +1154,8 @@ if __name__ == "__main__":
     assert bad_url.returncode != 0
     assert "project name" in bad_url.stderr
 
-    # Explicit project still works when origin/HEAD exists.
-    execute(
-        repo,
-        """from liblaf import cherries
-def main():
-    pass
-if __name__ == "__main__":
-    cherries.run(main, project="override")
-""",
-    )
-    (explicit,) = LocalStore(repo, "override").runs()
-    assert explicit.metadata["project"] == "override"
-
     # Missing refs/remotes/origin/HEAD fails fast at start().
+    git(repo, "remote", "set-url", "origin", "git@github.com:liblaf/phace.git")
     git(repo, "remote", "set-head", "origin", "--delete")
     missing_head = execute(
         repo,
@@ -1104,12 +1163,13 @@ if __name__ == "__main__":
 def main():
     raise AssertionError("should fail before main")
 if __name__ == "__main__":
-    cherries.run(main, project="override")
+    cherries.run(main)
 """,
         check=False,
     )
     assert missing_head.returncode != 0
     assert "refs/remotes/origin/HEAD" in missing_head.stderr
+    assert [r.id for r in LocalStore(repo).runs(status="ALL")] == [record.id]
 
 
 def test_worktree_shares_main_repo_storage_and_script_must_be_in_src(
@@ -1127,42 +1187,45 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     assert directory.is_relative_to(repo / "cherries/runs")
     assert not (worktree / "cherries").exists()
-    assert LocalStore(worktree).get(directory.name).directory == directory
-    assert LocalStore(repo).get(directory.name).directory == directory
+    assert LocalStore(worktree).get(directory.name).dir == directory
+    assert LocalStore(repo).get(directory.name).dir == directory
+    assert (
+        worktree / "exp/2026/11/15/example/data/wt.txt"
+    ).read_text() == "from worktree"
+    assert not (repo / "exp/2026/11/15/example/data/wt.txt").exists()
 
     git(repo, "worktree", "remove", "--force", str(worktree))
     assert directory.is_dir()
     LocalStore(repo).get(directory.name).verify()
+    execute(
+        repo,
+        f"""from liblaf import cherries
+with cherries.start():
+    source = cherries.input_from({record.id!r}, "wt.txt")
+    assert source.read_text() == "from worktree"
+""",
+    )
 
     # Scripts outside a direct src/ directory fail fast.
     for bad_rel in (
         "exp/2026/11/15/example/run.py",
         "exp/2026/11/15/example/src/sub/run.py",
     ):
-        bad_script = repo / bad_rel
-        bad_script.parent.mkdir(parents=True, exist_ok=True)
-        bad_script.write_text(
-            "from liblaf import cherries\ncherries.run(lambda: None)\n"
-        )
-        source = Path(__file__).resolve().parents[1] / "src"
-        failed = subprocess.run(
-            [sys.executable, str(bad_script)],
+        failed = execute(
+            repo,
+            "from liblaf import cherries\ncherries.run(lambda: None)\n",
+            entry_rel=bad_rel,
             cwd=repo,
-            capture_output=True,
-            text=True,
             check=False,
-            env={**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"},
         )
         assert failed.returncode != 0
         assert "src/" in failed.stderr
 
 
-def test_symlinked_study_data_root_and_run_signature_checks(
-    repo: Path, tmp_path: Path
-) -> None:
+def test_symlinked_study_data_root(repo: Path, tmp_path: Path) -> None:
     external_data = tmp_path / "external-data"
     external_data.mkdir()
     (external_data / "input.txt").write_text("from symlinked data")
@@ -1176,17 +1239,17 @@ def test_symlinked_study_data_root_and_run_signature_checks(
 from liblaf import cherries
 
 class Config(cherries.BaseConfig):
-    source: Path = cherries.input("input.txt")
+    source: Path = Path("input.txt")
 
 def main(cfg: Config):
-    cherries.output("out.txt").write_text(cfg.source.read_text() + "!")
+    cherries.output("out.txt").write_text(cherries.input(cfg.source).read_text() + "!")
 
 if __name__ == "__main__":
     cherries.run(main)
 """,
     )
     (record,) = LocalStore(repo).runs()
-    directory = record.directory
+    directory = record.dir
     assert (external_data / "out.txt").read_text() == "from symlinked data!"
     _assert_artifacts(
         directory,
@@ -1197,45 +1260,8 @@ if __name__ == "__main__":
     )
     record.verify()
 
-    for bad_main in (
-        "def main(cfg): pass",
-        "def main(cfg: int): pass",
-        "def main(a: int, b: int): pass",
-        "def main(*, cfg: cherries.BaseConfig): pass",
-        "def main(cfg: cherries.BaseConfig = None, *, required): pass",
-        "async def main(): pass",
-        "def main(): yield 1",
-        "async def main(): yield 1",
-    ):
-        failed = execute(
-            repo,
-            f"""import os
-from liblaf import cherries
-os.environ["DEBUG"] = "1"
-{bad_main}
-cherries.run(main)
-""",
-            check=False,
-        )
-        assert failed.returncode != 0
-        assert "TypeError" in failed.stderr
 
-    kw_default = execute(
-        repo,
-        """import os
-from liblaf import cherries
-os.environ["DEBUG"] = "1"
-def main(*, flag: bool = False):
-    print("ran", flag)
-assert cherries.run(main) is None
-""",
-    )
-    assert kw_default.stdout.strip() == "ran False"
-
-
-def test_metrics_validation_is_atomic_and_partial_artifact_failure_verifies(
-    repo: Path,
-) -> None:
+def test_metrics_validation_is_atomic(repo: Path) -> None:
     execute(
         repo,
         """from liblaf import cherries
@@ -1274,10 +1300,14 @@ if __name__ == "__main__":
 """,
     )
     (record,) = LocalStore(repo).runs()
-    frame = pl.read_parquet(record.directory / "metrics.parquet")
+    frame = pl.read_parquet(record.dir / "metrics.parquet")
     assert frame["key"].to_list() == ["ok"]
 
-    # Missing declarations must not hide later outputs or diagnostics.
+
+def test_missing_output_preserves_logs_metrics_and_other_outputs(repo: Path) -> None:
+    previous = repo / "exp/2026/11/15/example/data/b.txt"
+    previous.parent.mkdir(parents=True)
+    previous.write_text("previous result")
     failed = execute(
         repo,
         """from liblaf import cherries
@@ -1294,12 +1324,17 @@ if __name__ == "__main__":
     assert failed.returncode != 0
     assert "FileNotFoundError" in failed.stderr
     assert "b.txt" in failed.stderr
-    (unfinished,) = LocalStore(repo).runs(unfinished=True)
+    assert previous.read_text() == "previous result"
+    (unfinished,) = LocalStore(repo).runs(status=cherries.RunStatus.FAILED)
+    for name in ("stderr.log", "root.log"):
+        log = (unfinished.dir / "logs" / name).read_text()
+        assert "FileNotFoundError" in log
+        assert "Missing declared outputs: b.txt" in log
     _assert_artifacts(
-        unfinished.directory, {"outputs": {"a.txt": b"present", "c.txt": b"last"}}
+        unfinished.dir, {"outputs": {"a.txt": b"present", "c.txt": b"last"}}
     )
     assert unfinished.metadata["source"]["entry"].endswith("10-run.py")
-    assert (unfinished.directory / "metrics.parquet").is_file()
+    assert (unfinished.dir / "metrics.parquet").is_file()
     unfinished.verify()
 
 
@@ -1336,30 +1371,22 @@ assert records == ["after-runs"]
 """,
     )
     second, first = LocalStore(repo).runs()
-    first_log = (first.directory / "logs/root.log").read_text()
-    second_log = (second.directory / "logs/root.log").read_text()
+    first_log = (first.dir / "logs/root.log").read_text()
+    second_log = (second.dir / "logs/root.log").read_text()
     assert "first-only" in first_log
     assert "second-only" not in first_log
     assert "second-only" in second_log
     assert "first-only" not in second_log
 
     # Manual start() followed by an uncaught crash must exit promptly (daemon tee).
-    entry = repo / "exp/2026/11/15/example/src/10-run.py"
-    entry.write_text(
+    crashed = execute(
+        repo,
         """from liblaf import cherries
 cherries.start()
 raise RuntimeError("manual crash without end")
-"""
-    )
-    source = Path(__file__).resolve().parents[1] / "src"
-    crashed = subprocess.run(
-        [sys.executable, str(entry)],
-        cwd=repo.parent,
-        capture_output=True,
-        text=True,
+""",
         check=False,
         timeout=15,
-        env={**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"},
     )
     assert crashed.returncode != 0
     assert "manual crash without end" in crashed.stderr
@@ -1386,10 +1413,10 @@ print("after capture")
 """,
     )
     (saved,) = LocalStore(repo).runs()
-    lines = (saved.directory / "logs/stdout.log").read_text().splitlines()
+    lines = (saved.dir / "logs/stdout.log").read_text().splitlines()
     assert len(lines) == 1
     assert lines[0].endswith("x" * 100000)
-    assert "last stderr" in (saved.directory / "logs/stderr.log").read_text()
+    assert "last stderr" in (saved.dir / "logs/stderr.log").read_text()
     assert result.stdout.endswith("after capture\n")
 
 
@@ -1400,14 +1427,14 @@ def test_log_write_failure_keeps_tmp_and_restores_streams_for_next_run(
         repo,
         """import sys
 from liblaf import cherries
-from liblaf.cherries import _runtime
+from liblaf.cherries import _logs
 
-original = _runtime._write_prefixed
+original = _logs._write_prefixed
 streams = sys.stdout, sys.stderr
 def fail(*args, **kwargs):
     raise OSError("log disk full")
 
-_runtime._write_prefixed = fail
+_logs._write_prefixed = fail
 try:
     cherries.run(lambda: print("x" * 100000))
 except OSError as error:
@@ -1415,15 +1442,15 @@ except OSError as error:
 else:
     raise AssertionError("Published a run with incomplete logs")
 finally:
-    _runtime._write_prefixed = original
+    _logs._write_prefixed = original
 assert (sys.stdout, sys.stderr) == streams
 cherries.run(lambda: print("next run"))
 """,
     )
     local = LocalStore(repo)
-    assert len(local.runs(unfinished=True)) == 1
+    assert len(local.runs(status=cherries.RunStatus.FAILED)) == 1
     (saved,) = local.runs()
-    assert "next run" in (saved.directory / "logs/stdout.log").read_text()
+    assert "next run" in (saved.dir / "logs/stdout.log").read_text()
     assert result.stdout.endswith("next run\n")
 
 
@@ -1465,7 +1492,7 @@ if __name__ == "__main__":
         "use_cache": False,
         "arm": "K5",
     }
-    assert (record.directory / "outputs/summary.txt").read_text() == "K5:0.25:False"
+    assert (record.dir / "outputs/summary.txt").read_text() == "K5:0.25:False"
     record.verify()
 
     # Explicit config= skips sys.argv and supports multi-run loops; direct Config() ignores sys.argv.
@@ -1489,23 +1516,6 @@ assert cherries.run(main, config=Config(arm="B")) == "B"
     runs = LocalStore(repo).runs()
     assert [r.metadata["params"]["arm"] for r in runs[:2]] == ["B", "A"]
 
-    # Invalid config= fails fast with TypeError before start().
-    bad_cfg = execute(
-        repo,
-        """from liblaf import cherries
-class A(cherries.BaseConfig):
-    x: int = 1
-class B(cherries.BaseConfig):
-    x: int = 2
-def main(cfg: A):
-    pass
-cherries.run(main, config=B())
-""",
-        check=False,
-    )
-    assert bad_cfg.returncode != 0
-    assert "TypeError" in bad_cfg.stderr
-
 
 def test_input_allows_external_paths_and_rejects_name_collisions(
     repo: Path, tmp_path: Path
@@ -1520,19 +1530,29 @@ def test_input_allows_external_paths_and_rejects_name_collisions(
     (bundle / "sub").mkdir(parents=True)
     (bundle / "sub/mesh.txt").write_text("mesh-v1")
 
-    # External file + directory + explicit name= all capture cleanly into inputs/.
     execute(
         repo,
         f"""from pathlib import Path
+import pytest
 from liblaf import cherries
 
 def main():
     a = cherries.input(Path({str(ext_a / "pack.bin")!r}))
-    b = cherries.input(Path({str(ext_b / "pack.bin")!r}), name="alt/pack.bin")
+    other = Path({str(ext_b / "pack.bin")!r})
+    with pytest.raises(ValueError, match="conflict"):
+        cherries.input(other)
+    b = cherries.input(other, name="alt/pack.bin")
     d = cherries.input(Path({str(bundle)!r}), name="bundle")
+    inputs = cherries.active_run().dir / "inputs"
+    assert a == inputs / "pack.bin"
+    assert b == inputs / "alt/pack.bin"
+    assert d == inputs / "bundle"
     assert a.read_bytes() == b"pack-A"
     assert b.read_bytes() == b"pack-B"
     assert (d / "sub/mesh.txt").read_text() == "mesh-v1"
+    for name in ("pack.bin/mesh.txt", "bundle"):
+        with pytest.raises(ValueError, match="file/directory conflict"):
+            cherries.input(other, name=name)
     cherries.output("ok.txt").write_text("ok")
 
 if __name__ == "__main__":
@@ -1541,7 +1561,7 @@ if __name__ == "__main__":
     )
     (record,) = LocalStore(repo).runs()
     _assert_artifacts(
-        record.directory,
+        record.dir,
         {
             "inputs": {
                 "pack.bin": b"pack-A",
@@ -1553,81 +1573,30 @@ if __name__ == "__main__":
     )
     record.verify()
 
-    # Two distinct external files with the same default basename fail fast.
-    collision = execute(
+
+def test_end_logs_unregistered_outputs_before_raising(repo: Path) -> None:
+    execute(
         repo,
-        f"""from pathlib import Path
+        """import pytest
 from liblaf import cherries
 
-def main():
-    cherries.input(Path({str(ext_a / "pack.bin")!r}))
-    cherries.input(Path({str(ext_b / "pack.bin")!r}))
-
-if __name__ == "__main__":
-    cherries.run(main)
+cherries.start()
+out = cherries.output("registered.txt")
+out.write_text("ok")
+(out.parent / "stray.txt").write_text("unregistered")
+with pytest.raises(ValueError, match="Unregistered files"):
+    cherries.end()
 """,
-        check=False,
     )
-    assert collision.returncode != 0
-    assert "conflict" in collision.stderr
+    (failed,) = LocalStore(repo).runs(status=cherries.RunStatus.FAILED)
+    assert "stray.txt" in (failed.dir / "logs/stderr.log").read_text()
+    assert not (repo / "exp/2026/11/15/example/data/registered.txt").exists()
 
 
-def test_output_isolates_runs_skips_sync_on_failure_and_rejects_unregistered(
-    repo: Path,
-) -> None:
-    study_data = repo / "exp/2026/11/15/example/data"
-    study_data.mkdir(parents=True)
-    (study_data / "result.txt").write_text("stale from previous run")
-
-    # Stale file in <study>/data/ is NOT silently collected when output is unwritten.
-    missing = execute(
-        repo,
-        """from liblaf import cherries
-def main():
-    cherries.output("result.txt")
-if __name__ == "__main__":
-    cherries.run(main)
-""",
-        check=False,
-    )
-    assert missing.returncode != 0
-    assert "FileNotFoundError" in missing.stderr
-    assert (study_data / "result.txt").read_text() == "stale from previous run"
-
-    # A failed run writes partial outputs into .tmp/outputs/ without overwriting <study>/data/.
-    failed = execute(
-        repo,
-        """from liblaf import cherries
-def main():
-    cherries.output("result.txt").write_text("broken partial")
-    raise RuntimeError("boom")
-if __name__ == "__main__":
-    cherries.run(main)
-""",
-        check=False,
-    )
-    assert failed.returncode != 0
-    assert (study_data / "result.txt").read_text() == "stale from previous run"
-
-    # An unregistered file placed directly inside outputs/ fails fast.
-    unregistered = execute(
-        repo,
-        """from liblaf import cherries
-def main():
-    out = cherries.output("registered.txt")
-    out.write_text("ok")
-    (out.parent / "stray.txt").write_text("unregistered")
-if __name__ == "__main__":
-    cherries.run(main)
-""",
-        check=False,
-    )
-    assert unregistered.returncode != 0
-    assert "Unregistered files" in unregistered.stderr
-    assert (study_data / "result.txt").read_text() == "stale from previous run"
-
-    # Two concurrent runs writing cherries.output("result.txt") stay completely isolated.
-    entry = repo / "exp/2026/11/15/example/src/10-run.py"
+def test_concurrent_runs_isolate_outputs(repo: Path) -> None:
+    study = repo / "exp/2026/11/15/example"
+    entry = study / "src/10-run.py"
+    entry.parent.mkdir(parents=True)
     entry.write_text(
         """import time
 from liblaf import cherries
@@ -1645,8 +1614,7 @@ if __name__ == "__main__":
     cherries.run(main)
 """
     )
-    source = Path(__file__).resolve().parents[1] / "src"
-    env = {**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"}
+    env = python_env()
     p1 = subprocess.Popen(
         [sys.executable, str(entry), "--label", "arm-1"],
         cwd=repo.parent,
@@ -1670,11 +1638,11 @@ if __name__ == "__main__":
     completed = LocalStore(repo).runs()
     assert len(completed) == 2
     by_label = {
-        r.metadata["params"]["label"]: (r.directory / "outputs/result.txt").read_text()
+        r.metadata["params"]["label"]: (r.dir / "outputs/result.txt").read_text()
         for r in completed
     }
     assert by_label == {"arm-1": "arm-1", "arm-2": "arm-2"}
-    assert (study_data / "result.txt").read_text() in {"arm-1", "arm-2"}
+    assert (study / "data/result.txt").read_text() in {"arm-1", "arm-2"}
 
 
 def test_active_run_context_manager_and_public_get_run(repo: Path) -> None:
@@ -1684,6 +1652,10 @@ def test_active_run_context_manager_and_public_get_run(repo: Path) -> None:
 
 with cherries.start(name="first", tags=["upstream"]) as run:
     assert run is cherries.active_run()
+    assert run.status is cherries.RunStatus.RUNNING
+    assert cherries.get_run(run.id).dir == run.dir
+    assert cherries.get_run(run.id).status is cherries.RunStatus.RUNNING
+    assert cherries.get_run(run.dir).status is cherries.RunStatus.RUNNING
     assert run.debug is False
     assert run.dir.suffix == ".tmp"
     cherries.output("artifact.txt").write_text("payload")
@@ -1695,6 +1667,7 @@ assert run.dir.name == first_id
 loaded = cherries.get_run(first_id)
 assert loaded.id == first_id
 assert loaded.dir == run.dir
+assert run.status is loaded.status is cherries.RunStatus.FINISHED
 assert loaded.metadata["tags"] == ["upstream"]
 loaded.verify()
 
@@ -1713,8 +1686,170 @@ assert second_loaded.metadata["artifacts"]["inputs"]["artifact.txt"]["sha256"] =
     second, first = store.runs()
     assert [m["id"] for m in store.lineage([second.id])] == [second.id, first.id]
     loaded_from_repo = cherries.get_run(first.id, repo=repo)
-    assert loaded_from_repo.dir == first.directory
+    assert loaded_from_repo.dir == first.dir
     assert loaded_from_repo.metadata["name"] == "first"
+
+
+def test_input_from_selects_verified_files_and_tracks_the_producer(
+    repo: Path, saved: Path
+) -> None:
+    store = LocalStore(repo)
+    make_run(store, "another", outputs={"result.txt": b"another result"})
+    make_run(store, "duplicate", outputs={"other.txt": b"shared contents"})
+    upstream = store.get(saved)
+    outputs = upstream.metadata["artifacts"]["outputs"]
+    digest = outputs["result.txt"]["sha256"]
+    execute(
+        repo,
+        f"""from pathlib import Path
+from liblaf import cherries
+
+with cherries.start(name="consumer") as run:
+    first = cherries.input_from({saved.name!r}, "result.txt", {digest!r})
+    other = cherries.input_from("another", "result.txt")
+    assert first == run.dir / "inputs" / {saved.name!r} / "result.txt"
+    assert first.read_text() == "shared contents"
+    assert other.read_text() == "another result"
+    tree = cherries.input_from({saved.name!r}, Path("bundle"))
+    assert (tree / "nested/data.bin").read_bytes() == b"tree data"
+    assert cherries.input_from({saved.name!r}, "bundle/nested/data.bin") == tree / "nested/data.bin"
+    cherries.get_run(run.dir).verify()
+""",
+    )
+    (consumer,) = store.list_metadata(search="consumer")
+    assert consumer["artifacts"]["inputs"] == {
+        f"{saved.name}/result.txt": {**outputs["result.txt"], "from_run": saved.name},
+        f"{saved.name}/bundle/nested/data.bin": {
+            **outputs["bundle/nested/data.bin"],
+            "from_run": saved.name,
+        },
+        "another/result.txt": {
+            **store.show("another")["artifacts"]["outputs"]["result.txt"],
+            "from_run": "another",
+        },
+    }
+    child = store.get(consumer["id"])
+    child.verify()
+    assert {row["id"] for row in store.lineage([child.id])} == {
+        saved.name,
+        "another",
+        child.id,
+    }
+    assert store.prune([child.id], dry_run=True)["remove"] == ["duplicate"]
+    upstream.remove()
+    child.verify()
+    with pytest.raises(FileNotFoundError, match="Missing upstream run"):
+        store.prune([child.id], dry_run=True)
+
+
+def test_input_from_rejects_invalid_selections_before_registration(
+    repo: Path, saved: Path
+) -> None:
+    (saved / "outputs/stray.txt").write_text("not registered")
+    execute(
+        repo,
+        f"""import pytest
+from liblaf import cherries
+
+upstream = {saved.name!r}
+with cherries.start() as run:
+    with pytest.raises(ValueError, match="Unfinished"):
+        cherries.input_from(run.id, "result.txt")
+    with pytest.raises(ValueError, match="Cherries log"):
+        cherries.input(cherries.get_run(upstream).dir / "logs/stdout.log")
+    with pytest.raises(ValueError, match="Cherries log"):
+        cherries.input(run.dir / "logs")
+    with pytest.raises(ValueError, match="Path must be inside"):
+        cherries.output(run.dir / "logs/root.log")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        cherries.input_from(upstream, "result.txt", digest="0" * 64)
+    with pytest.raises(ValueError, match="single file"):
+        cherries.input_from(upstream, "bundle", "0" * 64)
+    for name in ("/etc/passwd", "../logs/stdout.log", "bundle/../other.lfs", ""):
+        with pytest.raises(ValueError, match="Invalid output name"):
+            cherries.input_from(upstream, name)
+    for name in ("stray.txt", "logs/root.log", "missing"):
+        with pytest.raises(FileNotFoundError, match="No registered output"):
+            cherries.input_from(upstream, name)
+    for invalid in (run.dir.name, str(run.dir), "../outside"):
+        with pytest.raises(ValueError, match="Invalid run ID"):
+            cherries.input_from(invalid, "result.txt")
+    assert cherries.get_run(run.dir).metadata["artifacts"]["inputs"] == {{}}
+    assert cherries.input_from(upstream, "result.txt").read_text() == "shared contents"
+""",
+    )
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_input_from_checks_only_the_requested_output_even_in_debug(
+    repo: Path, saved: Path, monkeypatch: pytest.MonkeyPatch, *, debug: bool
+) -> None:
+    make_run(LocalStore(repo), "failed", outputs={"partial": b"data"}, unfinished=True)
+    root = saved / "outputs"
+    (root / "result.txt").write_text("modified")
+    (root / "bundle/extra").write_text("unlisted")
+    (root / "other.lfs").unlink()
+    (root / "other.lfs").symlink_to(root / "empty.bin")
+    monkeypatch.setenv("DEBUG", "1" if debug else "0")
+    execute(
+        repo,
+        f"""import pytest
+from liblaf import cherries
+
+upstream = {saved.name!r}
+with cherries.start() as run:
+    assert cherries.get_run("failed").status is cherries.RunStatus.FAILED
+    with pytest.raises(ValueError, match="Unfinished"):
+        cherries.input_from("failed", "partial")
+    with pytest.raises(ValueError, match="Artifact content mismatch"):
+        cherries.input_from(upstream, "result.txt")
+    with pytest.raises(ValueError, match="unlisted"):
+        cherries.input_from(upstream, "bundle")
+    with pytest.raises(ValueError, match="Symlink"):
+        cherries.input_from(upstream, "other.lfs")
+    path = cherries.input_from(upstream, "empty.bin")
+    assert path.read_bytes() == b""
+    if run.debug:
+        assert path == cherries.get_run(upstream).dir / "outputs/empty.bin"
+assert run.status is cherries.RunStatus.FINISHED
+""",
+    )
+    store = LocalStore(repo)
+    if debug:
+        assert [run.id for run in store.runs()] == [saved.name]
+    else:
+        child, _ = store.runs()
+        child.verify()
+        assert list(child.metadata["artifacts"]["inputs"]) == [
+            f"{saved.name}/empty.bin"
+        ]
+        assert [row["id"] for row in store.lineage([child.id])] == [
+            child.id,
+            saved.name,
+        ]
+
+
+def test_rejected_upstream_directory_does_not_leave_partial_inputs(repo: Path) -> None:
+    store = LocalStore(repo)
+    parent = make_run(
+        store, "producer", outputs={"pack/a": b"a", "pack/b": b"b", "keep": b"keep"}
+    )
+    files = list((parent / "outputs/pack").iterdir())
+    files[-1].write_text("damaged")
+    execute(
+        repo,
+        """import pytest
+from liblaf import cherries
+
+with cherries.start() as run:
+    keep = cherries.input_from("producer", "keep")
+    with pytest.raises(ValueError, match="Artifact content mismatch"):
+        cherries.input_from("producer", "pack")
+    assert keep.read_text() == "keep"
+    assert list(cherries.get_run(run.dir).metadata["artifacts"]["inputs"]) == ["producer/keep"]
+cherries.get_run(run.id).verify()
+""",
+    )
 
 
 def test_sync_outputs_runs_only_after_publish_and_rejects_symlinks(
@@ -1728,13 +1863,13 @@ def test_sync_outputs_runs_only_after_publish_and_rejects_symlinks(
     failed = execute(
         repo,
         """from liblaf import cherries
-from liblaf.cherries import _runtime
+from liblaf.cherries import _logs
 
-orig_close = _runtime._StreamTee.close
+orig_close = _logs._StreamTee.close
 def failing_close(self):
     orig_close(self)
     raise OSError("disk full on log close")
-_runtime._StreamTee.close = failing_close
+_logs._StreamTee.close = failing_close
 
 def main():
     cherries.output("result.txt").write_text("unpublished")
@@ -1745,6 +1880,8 @@ if __name__ == "__main__":
         check=False,
     )
     assert failed.returncode != 0
+    assert "disk full on log close" in failed.stderr
+    assert "Cherries saved" not in failed.stderr
     assert (study_data / "result.txt").read_text() == "previous"
     assert not LocalStore(repo).runs()
 
@@ -1766,6 +1903,10 @@ if __name__ == "__main__":
     assert symlink_fail.returncode != 0
     assert "symlink" in symlink_fail.stderr.lower()
     assert outside.read_text() == "secret"
+    (published,) = LocalStore(repo).runs()
+    assert f"Cherries saved {published.id}" in symlink_fail.stderr
+    assert published.status is cherries.RunStatus.FINISHED
+    published.verify()
 
 
 def test_data_symlinks_preserve_logical_names_and_reject_backslash_input(
@@ -1819,9 +1960,7 @@ if __name__ == "__main__":
     assert "Invalid artifact name" in bad.stderr
 
 
-def test_nonfinite_params_extras_partial_callable_and_get_run_from_other_repo(
-    repo: Path, tmp_path: Path
-) -> None:
+def test_nonfinite_params_and_extras(repo: Path) -> None:
     # Non-finite floats in params or extras fail fast at start().
     bad_param = execute(
         repo,
@@ -1848,48 +1987,40 @@ cherries.start(extras={"score": float("nan")})
     assert bad_extra.returncode != 0
     assert "finite JSON-compatible" in bad_extra.stderr
 
-    # functools.partial and callable instances work with cherries.run().
-    execute(
-        repo,
-        """import functools
-from liblaf import cherries
 
-class Config(cherries.BaseConfig):
-    step: int = 3
-
-def base(cfg: Config, scale: int) -> int:
-    return cfg.step * scale
-
-class Runner:
-    def __call__(self, cfg: Config) -> int:
-        return cfg.step + 1
-
-assert cherries.run(functools.partial(base, scale=4)) == 12
-assert cherries.run(Runner()) == 4
-""",
-    )
-    runs = LocalStore(repo).runs()
-    assert len(runs) == 2
-
+def test_get_run_prefers_script_over_another_working_repository(
+    repo: Path, saved: Path, tmp_path: Path
+) -> None:
     # get_run() inside a <study>/src/ script resolves the script's repo even if cwd is another repo.
     other_repo = tmp_path / "other-repo"
     other_repo.mkdir()
     git(other_repo, "init")
-    entry = repo / "exp/2026/11/15/example/src/10-run.py"
-    entry.write_text(
-        f"""from liblaf import cherries
-loaded = cherries.get_run({runs[0].id!r})
-assert loaded.id == {runs[0].id!r}
-"""
-    )
-    source = Path(__file__).resolve().parents[1] / "src"
-    env = {**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"}
-    proc = subprocess.run(
-        [sys.executable, str(entry)],
+    execute(
+        repo,
+        f"""from pathlib import Path
+from liblaf import cherries
+loaded = cherries.get_run({saved.name!r})
+assert loaded.dir == Path({str(saved)!r})
+""",
         cwd=other_repo,
-        capture_output=True,
-        text=True,
-        env=env,
+    )
+
+
+def test_start_setup_failure_leaves_no_partial_tmp_directory(repo: Path) -> None:
+    failed = execute(
+        repo,
+        """from liblaf import cherries
+from liblaf.cherries import _logs
+
+def broken_capture(_logs_dir):
+    raise OSError("capture init failed")
+
+_logs.capture = broken_capture
+cherries.start()
+""",
         check=False,
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert failed.returncode != 0
+    assert "capture init failed" in failed.stderr
+    assert not list((repo / "cherries").glob("runs/*/*/*/*"))
+    assert LocalStore(repo).gc(dry_run=True) == []

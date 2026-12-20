@@ -30,10 +30,10 @@ with uv in your own Git project. You'll need Linux, Python 3.14+ and Bash.
 
 ## Look up a detail
 
-- [Python API][liblaf.cherries] and [command-line reference](design/cherries/cli.md)
+- [Python API][liblaf.cherries] and [command-line reference](reference/cli.md)
 - [Archive settings and recording mode](reference/configuration.md)
 - [Directory layout, `run.yaml` and metrics](reference/run-format.md)
 
-[How recording works](design/cherries/storage.md) explains what survives
+[How recording works](explanation/storage.md) explains what survives
 a rerun, what Git supplies and what a matching file can tell you about
 two experiments.

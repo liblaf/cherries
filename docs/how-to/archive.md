@@ -19,7 +19,7 @@ other [Restic password variables](../reference/configuration.md#password-sources
 set. Create the Cherries configuration directory.
 
 ```bash
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/cherries"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/liblaf/cherries"
 mkdir -p "$config_dir"
 ```
 
@@ -39,10 +39,12 @@ filename for the new archive. Store a secure copy of the password separately
 so you can recover the archive on another machine.
 
 Select both the repository and the password file for this shell.
+Use an absolute path for `RESTIC_PASSWORD_FILE` so Restic can find it
+from inside each run directory.
 
 ```bash
 export CHERRIES_REMOTE="$HOME/cherries-archive"
-export RESTIC_PASSWORD_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cherries/restic-password"
+export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
 ```
 
 Keep both settings together. `CHERRIES_REMOTE` bypasses the password file
@@ -53,40 +55,54 @@ To reuse this pair across shells, see
 ## Publish a run
 
 Replace `RUN_ID` with the ID of the [local run](review.md) you want to
-archive. Look for `project` in its manifest.
+archive. Inspect the manifest and verify the saved files.
 
 ```bash
 cherries show RUN_ID
+cherries verify RUN_ID
 ```
 
-Use that name for `PROJECT` to verify the saved files and see which
-earlier runs supplied the inputs.
+Publish this run, including the copies of its inputs. The first push
+creates the archive if needed.
 
 ```bash
-cherries --project PROJECT verify RUN_ID
-cherries --project PROJECT lineage RUN_ID
+cherries push RUN_ID
 ```
 
-If verification succeeds, you can archive the result together with
-those [upstream runs](lineage.md). Omit `--lineage` to archive just the
-selected run. The first push creates the archive if needed.
+The command prints the **snapshot ID** of this revision. Keep the
+**run ID** and project name for recovery. Compare the archived `id`,
+`project` and `artifacts` with the local record.
 
 ```bash
-cherries --project PROJECT push RUN_ID --lineage
+cherries show --remote RUN_ID
 ```
 
-With `--lineage` each output row pairs a **run ID** with a **snapshot ID**.
-Keep the project and **run ID** for recovery.
+If you [attach a report](report.md), push the run again to publish
+the report under the same run ID.
 
-Check the archived `id`, `project` and `artifacts` against the local record.
+## Include upstream runs
+
+To rerun a script that calls `input_from` on another machine, you also
+need the [runs that supplied its inputs](lineage.md). Inspect the local
+history and compare it with the archive.
 
 ```bash
-cherries --project PROJECT --remote show RUN_ID
+cherries log RUN_ID
+cherries log --remote RUN_ID
 ```
 
-Pushing an unchanged run reuses its snapshot. If you
-[attach a report](report.md) and push again, the new snapshot has
-the same run ID.
+If the archive reports a missing upstream run, push that ID from a
+checkout that has it. Replace `UPSTREAM_ID` with the missing ID.
+
+```bash
+cherries push UPSTREAM_ID
+```
+
+Repeat until the archive has the full history. For a first upload, you
+can name both runs at once with `cherries push UPSTREAM_ID RUN_ID`.
+Each row then pairs a run ID with a snapshot ID. When the upstream run
+is already archived, pushing just the new result leaves its reports and
+tags untouched.
 
 ## Test recovery in an empty repository
 
@@ -94,10 +110,14 @@ To try a restore without touching your original runs, run `git init`
 in an empty directory outside your project. This gives you a separate
 run store. A linked worktree would share your existing runs.
 
-Keep Cherries active and [restore the run](restore.md) using the project
-and run ID you saved. The archive settings exported above still apply.
-If you used a project configuration file, select the same archive in the
-new repository.
+Keep Cherries active and select the same archive. The settings exported
+above still apply. An empty repository has no Git `origin`, so supply the
+original project name from the manifest as `PROJECT`.
+
+```bash
+cherries --project PROJECT pull RUN_ID
+cherries verify RUN_ID
+```
 
 ## Check the archive
 

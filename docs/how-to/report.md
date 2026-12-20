@@ -6,7 +6,7 @@ only a filename, [find the run ID](review.md) first.
 
 ## Label the result
 
-Choose a run from `cherries list`. Replace `RUN_ID` with its ID to see
+Choose a run from `cherries log`. Replace `RUN_ID` with its ID to see
 the saved inputs, outputs and existing annotations before editing.
 
 ```bash
@@ -25,7 +25,7 @@ cherries edit RUN_ID --description "Midpoint of the original pair" \
 Find the run by its new tag and description.
 
 ```bash
-cherries list --tag reviewed --search Midpoint
+cherries log --tag reviewed --search Midpoint
 ```
 
 The ID should appear in the listing. `cherries show` displays the count

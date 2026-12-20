@@ -13,10 +13,15 @@ from typing import Any
 import pytest
 
 from liblaf.cherries import _io
-from liblaf.cherries._io import copy, write_yaml
-from liblaf.cherries._storage import LocalStore, matches_filters, resolve_lineage
+from liblaf.cherries._io import copy, lock_run, write_yaml
+from liblaf.cherries._storage import (
+    LocalStore,
+    RunStatus,
+    matches_filters,
+    resolve_lineage,
+)
 
-from .conftest import execute, make_run
+from .conftest import execute, git, make_run
 
 
 def test_local_edit_add_and_verify(repo: Path, saved: Path, tmp_path: Path) -> None:
@@ -44,17 +49,15 @@ def test_local_edit_add_and_verify(repo: Path, saved: Path, tmp_path: Path) -> N
     (attachment / "nested/a.lfs").write_bytes(b"literal suffix")
     (attachment / "nested/zero").write_bytes(b"")
     run.add(attachment, "assets/attachment")
-    assert (run.directory / "assets/attachment/nested/file.txt").read_text() == (
-        "attachment"
-    )
-    assert (run.directory / "assets/attachment/nested/a.lfs").read_bytes() == (
+    assert (run.dir / "assets/attachment/nested/file.txt").read_text() == ("attachment")
+    assert (run.dir / "assets/attachment/nested/a.lfs").read_bytes() == (
         b"literal suffix"
     )
-    assert (run.directory / "assets/attachment/nested/zero").read_bytes() == b""
-    assert not (run.directory / "assets/attachment/nested/empty").exists()
+    assert (run.dir / "assets/attachment/nested/zero").read_bytes() == b""
+    assert not (run.dir / "assets/attachment/nested/empty").exists()
 
     # Extra freeform notes in the run directory are allowed.
-    (run.directory / "notes.txt").write_text("freeform note\n")
+    (run.dir / "notes.txt").write_text("freeform note\n")
 
     for forbidden in ("outputs/result.txt", "figs/loss.png"):
         with pytest.raises(ValueError, match="fixed"):
@@ -80,7 +83,7 @@ def test_corrupt_manifest_fails_verify(
     record = LocalStore(repo).get(saved.name)
     data = record.metadata
     data["artifacts"]["outputs"] = {name: entry}
-    write_yaml(record.directory / "run.yaml", data)
+    write_yaml(record.dir / "run.yaml", data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         record.verify()
 
@@ -266,9 +269,9 @@ def test_explicit_project_limits_queries_archiving_and_cleanup(repo: Path) -> No
     assert primary.gc() == []
     assert protected.exists()
     assert pending.exists()
-    assert other.gc(dry_run=True) == ["active.tmp"]
+    assert other.gc(dry_run=True) == ["active"]
     assert pending.exists()
-    assert other.gc() == ["active.tmp"]
+    assert other.gc() == ["active"]
     assert not pending.exists()
     assert {r.id for r in LocalStore(repo).runs()} == {"selected", "protected"}
 
@@ -285,20 +288,20 @@ from liblaf.cherries._storage import LocalStore
 
 store = LocalStore(Path(__file__).parent)
 with cherries.start() as run:
-    active = store.get(run.dir)
+    active = store.get(run.id)
     try:
         active.remove()
     except BlockingIOError:
         pass
     else:
         raise AssertionError("Removed an active experiment")
-    assert store.gc(dry_run=True) == ["abandoned.tmp"]
-    assert store.gc(dry_run=False) == ["abandoned.tmp"]
-    assert active.directory.exists()
+    assert store.gc(dry_run=True) == ["abandoned"]
+    assert store.gc(dry_run=False) == ["abandoned"]
+    assert active.dir.exists()
 """,
     )
     assert not abandoned.exists()
-    assert not local.runs(unfinished=True)
+    assert not local.runs(status=RunStatus.FAILED)
     assert len(local.runs()) == 2
 
 
@@ -331,6 +334,8 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     assert store.lineage(tags=["nonexistent"]) == []
     with pytest.raises(ValueError, match="No runs matched"):
         store.prune(tags=["nonexistent"])
+    with pytest.raises(ValueError, match="No runs matched"):
+        store.prune(["run-a"], tags=["nonexistent"])
     assert store.find("run-dead") is not None
 
     dry = store.prune(tags=["selected"], dry_run=True)
@@ -343,14 +348,131 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     assert sorted(r.id for r in store.runs()) == ["run-a", "run-b", "run-c"]
     assert pending.exists()
 
-    assert store.gc(dry_run=True) == ["run-wip.tmp"]
+    assert store.gc(dry_run=True) == ["run-wip"]
     assert pending.exists()
-    assert store.gc() == ["run-wip.tmp"]
+    assert store.gc() == ["run-wip"]
     assert not pending.exists()
     assert sorted(r.id for r in store.runs()) == ["run-a", "run-b", "run-c"]
 
 
-def test_select_runs_supports_all_tags_lineage_and_rejects_invalid_combos(
+def test_lineage_keeps_explicit_and_inferred_inputs_independent() -> None:
+    same = {"sha256": "a" * 64, "size": 1}
+    records = {
+        "a": {"artifacts": {"inputs": {}, "outputs": {"result": same}}},
+        "b": {"artifacts": {"inputs": {}, "outputs": {"result": same}}},
+        "child": {
+            "artifacts": {
+                "inputs": {"a/result": {**same, "from_run": "a"}},
+                "outputs": {},
+            }
+        },
+        "other": {"artifacts": {"inputs": {"data": same}, "outputs": {}}},
+    }
+    assert resolve_lineage(records, ["child"]) == {"child", "a"}
+    assert resolve_lineage(records, ["child", "other"]) == {"child", "other", "a", "b"}
+
+
+def test_prune_protects_active_lineage_across_worktrees(
+    repo: Path, tmp_path: Path
+) -> None:
+    store = LocalStore(repo)
+    make_run(store, "baseline", tags=["keep"])
+    make_run(store, "source", outputs={"mesh": b"input"})
+    make_run(store, "model", inputs={"mesh": b"input"}, outputs={"result": b"same"})
+    duplicate = make_run(store, "duplicate", outputs={"result": b"same"})
+    linked = tmp_path / "linked"
+    git(repo, "worktree", "add", "--detach", str(linked), "HEAD")
+    result = execute(
+        linked,
+        f"""from pathlib import Path
+from liblaf import cherries
+from liblaf.cherries._storage import LocalStore
+
+store = LocalStore(Path({str(repo)!r}))
+with cherries.start() as child:
+    cherries.input_from("model", "result")
+    plan = store.prune(tags=["keep"], dry_run=True)
+    assert plan == {{"keep": ["source", "model", "baseline"], "remove": ["duplicate"]}}
+    assert store.prune(tags=["keep"]) == plan
+    assert store.get(child.id).dir == child.dir
+print(child.id)
+""",
+    )
+    assert not duplicate.exists()
+    child_id = result.stdout.strip()
+    assert {row["id"] for row in store.lineage([child_id])} == {
+        child_id,
+        "model",
+        "source",
+    }
+    assert store.prune(tags=["keep"], dry_run=True)["keep"] == ["baseline"]
+
+
+def test_prune_active_inputs_protect_only_while_running(repo: Path) -> None:
+    store = LocalStore(repo)
+    make_run(store, "keep")
+    producer = make_run(store, "source", outputs={"mesh": b"data"})
+    pending = make_run(
+        store, "job", tags=["active"], inputs={"copy": b"data"}, unfinished=True
+    )
+    with lock_run(pending):
+        with pytest.raises(ValueError, match="No runs matched"):
+            store.prune(tags=["active"])
+        with pytest.raises(ValueError, match="Unfinished"):
+            store.prune(["job"])
+        assert store.prune(["keep"]) == {"keep": ["source", "keep"], "remove": []}
+        assert producer.exists()
+
+    assert store.prune(["keep"]) == {"keep": ["keep"], "remove": ["source"]}
+    assert pending.exists()
+    assert not producer.exists()
+
+
+def test_prune_stops_before_deletion_for_broken_active_lineage(repo: Path) -> None:
+    store = LocalStore(repo)
+    make_run(store, "keep")
+    spare = make_run(store, "spare")
+    pending = make_run(
+        store, "active", inputs={"missing/mesh": b"data"}, unfinished=True
+    )
+    data = store.show("active")
+    data["artifacts"]["inputs"]["missing/mesh"]["from_run"] = "missing"
+    write_yaml(pending / "run.yaml", data)
+    with lock_run(pending), pytest.raises(FileNotFoundError, match="Missing upstream"):
+        store.prune(["keep"])
+    assert spare.exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "parent", "payload"),
+    [
+        ("producer/result", "other", b"original"),
+        ("producer/missing", "producer", b"original"),
+        ("producer/result", "producer", b"modified"),
+    ],
+)
+def test_prune_stops_on_inconsistent_explicit_input(
+    repo: Path, path: str, parent: str, payload: bytes
+) -> None:
+    store = LocalStore(repo)
+    producer = make_run(store, "producer", outputs={"result": b"original"})
+    other = make_run(store, "other", outputs={"result": b"original"})
+    child = make_run(store, "consumer", inputs={path: payload})
+    data = store.show(child)
+    data["artifacts"]["inputs"][path]["from_run"] = parent
+    write_yaml(child / "run.yaml", data)
+
+    store.get(child).verify()
+    with pytest.raises(ValueError, match="does not match upstream"):
+        store.lineage([child])
+    with pytest.raises(ValueError, match="does not match upstream"):
+        store.prune([child])
+    assert producer.exists()
+    assert other.exists()
+    assert child.exists()
+
+
+def test_archive_selection_only_includes_requested_finished_runs(
     repo: Path,
 ) -> None:
     store = LocalStore(repo)
@@ -366,13 +488,10 @@ def test_select_runs_supports_all_tags_lineage_and_rejects_invalid_combos(
         "run-c",
     ]
     assert [r.id for r in store.select_runs(tags=["selected"])] == ["run-b"]
-    assert [r.id for r in store.select_runs(tags=["selected"], lineage=True)] == [
-        "run-a",
+    assert [r.id for r in store.select_runs(["run-b"])] == ["run-b"]
+    assert [r.id for r in store.select_runs(["run-c"], tags=["selected"])] == [
         "run-b",
-    ]
-    assert [r.id for r in store.select_runs(["run-b"], lineage=True)] == [
-        "run-a",
-        "run-b",
+        "run-c",
     ]
     with pytest.raises(ValueError, match="Cannot combine --all"):
         store.select_runs(["run-a"], all_runs=True)
@@ -380,10 +499,12 @@ def test_select_runs_supports_all_tags_lineage_and_rejects_invalid_combos(
         store.select_runs()
     with pytest.raises(ValueError, match="No runs matched"):
         store.select_runs(tags=["missing"])
+    with pytest.raises(ValueError, match="No runs matched"):
+        store.select_runs(["run-a"], tags=["missing"])
     with pytest.raises(ValueError, match="Unfinished"):
         store.select_runs(["run-a", pending])
     with pytest.raises(ValueError, match="Unfinished"):
-        store.select_runs([pending], lineage=True)
+        store.select_runs([pending], tags=["selected"])
     with pytest.raises(ValueError, match="Unfinished"):
         store.lineage([pending])
     with pytest.raises(ValueError, match="Unfinished"):
@@ -391,6 +512,11 @@ def test_select_runs_supports_all_tags_lineage_and_rejects_invalid_combos(
 
     with pytest.raises(ValueError, match="Invalid run ID"):
         _io.validate_metadata({**store.get("run-a").metadata, "id": "../escape"})
+    with pytest.raises(ValueError, match="Invalid run ID"):
+        _io.run_directory(store.runs_dir, "bad.tmp", "2026-11-15T08:00:00+08:00")
+    bad_status: Any = "INVALID"
+    with pytest.raises(ValueError, match="Invalid status filter"):
+        store.runs(status=bad_status)
 
 
 def test_resolve_lineage_rejects_unknown_seed() -> None:
@@ -405,10 +531,10 @@ def test_edit_and_add_reject_unfinished_runs_and_validate_before_copy(
     pending = make_run(store, "wip", unfinished=True)
     asset = tmp_path / "plot.png"
     asset.write_bytes(b"img")
-    with pytest.raises(ValueError, match="unfinished"):
-        store.get(pending).edit(description="nope")
-    with pytest.raises(ValueError, match="unfinished"):
-        store.get(pending).add(asset, "assets/plot.png")
+    with pytest.raises(ValueError, match="Unfinished"):
+        store.get("wip").edit(description="nope")
+    with pytest.raises(ValueError, match="Unfinished"):
+        store.get("wip").add(asset, "assets/plot.png")
     assert not (pending / "assets/plot.png").exists()
 
     # Bare directory targets and directory reports fail cleanly.
@@ -425,19 +551,24 @@ def test_local_get_supports_ids_unfinished_ids_paths_and_detects_ambiguity(
 ) -> None:
     local = LocalStore(repo)
     run = local.get(saved.name)
-    assert run.directory == saved
     assert run.dir == saved
-    assert local.get(saved).directory == saved
+    assert local.get(saved).dir == saved
     pending = make_run(
         local,
         "unfinished",
         start_time="2024-02-29T23:59:59+08:00",
         unfinished=True,
     )
-    assert local.get("unfinished.tmp").directory == pending
-    assert local.get(pending).directory == pending
-    assert {run.directory for run in local.runs(unfinished=True)} == {pending}
-    assert {run.directory for run in local.runs()} == {saved}
+    assert local.get("unfinished").dir == pending
+    with pytest.raises(ValueError, match="Invalid run ID"):
+        local.get("unfinished.tmp")
+    assert local.get(pending).dir == pending
+    assert {run.dir for run in local.runs(status=RunStatus.FAILED)} == {pending}
+    assert {run.dir for run in local.runs()} == {saved}
+
+    make_run(local, "unfinished")
+    with pytest.raises(ValueError, match="Ambiguous run ID"):
+        local.get("unfinished")
 
     duplicate = local.runs_dir / "2020/02/29" / saved.name
     shutil.copytree(saved, duplicate)
@@ -472,14 +603,14 @@ def test_local_list_metadata_filters_limits_and_rejects_corrupt_yaml(
     bad = local.get(make_run(local, "bad-meta", unfinished=True))
     data = bad.metadata
     del data["version"]
-    write_yaml(bad.directory / "run.yaml", data)
+    write_yaml(bad.dir / "run.yaml", data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         bad.verify()
 
     partial_source = local.get(make_run(local, "partial-source", unfinished=True))
     partial_data = partial_source.metadata
     partial_data["source"] = {"head": "a" * 40}
-    write_yaml(partial_source.directory / "run.yaml", partial_data)
+    write_yaml(partial_source.dir / "run.yaml", partial_data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         partial_source.verify()
 
@@ -495,13 +626,13 @@ def test_local_list_metadata_filters_limits_and_rejects_corrupt_yaml(
             "base": "a" * 40,
             "head": "a" * 40,
         }
-        write_yaml(bad_entry.directory / "run.yaml", bad_entry_data)
+        write_yaml(bad_entry.dir / "run.yaml", bad_entry_data)
         with pytest.raises(ValueError, match="source entry"):
             bad_entry.verify()
 
     null_desc = local.get(make_run(local, "null-desc", unfinished=True))
     null_desc_data = {**null_desc.metadata, "description": None}
-    write_yaml(null_desc.directory / "run.yaml", null_desc_data)
+    write_yaml(null_desc.dir / "run.yaml", null_desc_data)
     with pytest.raises(ValueError, match="description must be a string or omitted"):
         null_desc.verify()
 
@@ -512,11 +643,11 @@ def test_local_list_metadata_filters_limits_and_rejects_corrupt_yaml(
         "a": {"sha256": "0" * 64, "size": 0},
         "a/b": {"sha256": "0" * 64, "size": 0},
     }
-    write_yaml(conflict.directory / "run.yaml", conflict_data)
+    write_yaml(conflict.dir / "run.yaml", conflict_data)
     with pytest.raises(ValueError, match="conflict"):
         conflict.verify()
     conflict_data["artifacts"]["outputs"] = []
-    write_yaml(conflict.directory / "run.yaml", conflict_data)
+    write_yaml(conflict.dir / "run.yaml", conflict_data)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
         conflict.verify()
 
@@ -632,18 +763,41 @@ def test_edit_order_add_edge_cases_and_verify_symlink_rejection(
         run.verify()
 
 
-def test_store_gc_corrupt_tmp_get_normalization_show_validation_and_add_str(
+@pytest.mark.parametrize("project", [None, "experiment"])
+def test_gc_keeps_and_reports_unidentified_directories(
+    repo: Path, project: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = LocalStore(repo, project)
+    failed = make_run(store, "failed", unfinished=True)
+    unknown = failed.with_name("unknown.tmp")
+    unknown.mkdir()
+    malformed = make_run(store, "malformed", unfinished=True)
+    (malformed / "run.yaml").write_text("not: [valid")
+    partial = make_run(store, "partial", unfinished=True)
+    (partial / "run.yaml").write_text("project: experiment\n")
+    misplaced = make_run(store, "misplaced", unfinished=True)
+    misplaced = misplaced.rename(misplaced.with_name("wrong-id.tmp"))
+    for preview in (True, False):
+        caplog.clear()
+        assert store.gc(dry_run=preview) == ["failed"]
+        assert failed.exists() is preview
+        for directory in (unknown, malformed, partial, misplaced):
+            assert directory.exists()
+            assert str(directory) in caplog.text
+
+
+def test_store_get_normalization_show_validation_and_add_str(
     repo: Path, saved: Path, tmp_path: Path
 ) -> None:
     local = LocalStore(repo)
 
     # get() handles normalized '..' paths and symlinked ancestors above runs_dir.
     dotted = saved.parent / ".." / saved.parent.name / saved.name
-    assert local.get(dotted).directory == saved
+    assert local.get(dotted).dir == saved
     alias_repo = tmp_path / "repo-link"
     alias_repo.symlink_to(repo, target_is_directory=True)
     linked_run = alias_repo / saved.relative_to(repo)
-    assert local.get(linked_run).directory == saved
+    assert local.get(linked_run).dir == saved
 
     # Run.add() accepts str paths and rejects empty source directories.
     note = tmp_path / "note.txt"
@@ -655,21 +809,35 @@ def test_store_gc_corrupt_tmp_get_normalization_show_validation_and_add_str(
     with pytest.raises(ValueError, match="contains no files"):
         local.get(saved.name).add(empty_dir, "assets/empty")
 
-    # LocalStore.gc() removes corrupt/missing-run.yaml .tmp dirs when unfiltered.
-    broken_tmp = local.runs_dir / "2026/11/15/broken-orphan.tmp"
-    broken_tmp.mkdir(parents=True)
-    (broken_tmp / "run.yaml").write_text("not: [valid", encoding="utf-8")
-    assert local.gc(dry_run=True) == ["broken-orphan.tmp"]
-    assert broken_tmp.exists()
-    assert local.gc() == ["broken-orphan.tmp"]
-    assert not broken_tmp.exists()
-
-    # LocalStore.show() and list_metadata() validate run.yaml schema.
+    # LocalStore.show() and list_metadata() validate run.yaml schema before project filtering.
     bad = make_run(local, "schema-bad", outputs={"x": b"1"})
     data = local.get(bad.name).metadata
-    del data["version"]
+    del data["project"]
     write_yaml(bad / "run.yaml", data)
+    scoped = LocalStore(repo, "experiment")
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
-        local.show(bad.name)
+        scoped.show(bad.name)
     with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
-        local.list_metadata()
+        scoped.list_metadata()
+    with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
+        scoped.get(bad.name)
+
+
+def test_manifest_rejects_null_source_and_null_from_run(repo: Path) -> None:
+    local = LocalStore(repo)
+    with pytest.raises(FileNotFoundError, match="missing"):
+        local.prune(["missing"], dry_run=True)
+    with pytest.raises(ValueError, match="No runs matched"):
+        local.prune(tags=["missing"], dry_run=True)
+
+    null_from_run = local.get(make_run(local, "null-from-run", inputs={"a": b"1"}))
+    data = null_from_run.metadata
+    data["artifacts"]["inputs"]["a"]["from_run"] = None
+    write_yaml(null_from_run.dir / "run.yaml", data)
+    with pytest.raises(ValueError, match="from_run must be a run ID or omitted"):
+        null_from_run.verify()
+
+    null_source = local.get(make_run(local, "null-source", unfinished=True))
+    write_yaml(null_source.dir / "run.yaml", {**null_source.metadata, "source": None})
+    with pytest.raises(ValueError):  # noqa: PT011 - Pydantic ValidationError
+        null_source.verify()

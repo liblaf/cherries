@@ -21,7 +21,9 @@ words:
   - fflush
   - ficlone
   - fieldz
+  - fspath
   - fstat
+  - gobin
   - grimp
   - hynek
   - kiritimati
@@ -36,7 +38,6 @@ words:
   - noreplace
   - numpy
   - orhun
-  - pathish
   - phace
   - pipx
   - pycache

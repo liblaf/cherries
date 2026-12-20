@@ -2,8 +2,8 @@
 
 Recording and local queries work without an archive. Cherries reads
 Restic settings only for `push`, `pull` and commands that select
-`--remote`. Configuring a default archive leaves `list`, `show`, `lineage`,
-`prune`, `remove` and `gc` local by default.
+`--remote`. Configuring a default archive leaves `log`, `show`, `rm`,
+`prune` and `gc` local by default.
 
 ## Repository selection
 
@@ -13,33 +13,32 @@ from a lower priority file.
 
 | Priority | Repository source | Base for a relative local path |
 | --- | --- | --- |
-| 1 | `--remote REPOSITORY` | Working directory of the CLI |
-| 2 | `CHERRIES_REMOTE` | Working directory of the CLI |
-| 3 | `cherries.toml` in the selected checkout | That checkout's root |
-| 4 | `cherries.toml` in the main checkout, for a linked worktree | Main checkout's root |
-| 5 | User `config.toml` | Directory containing `config.toml` |
+| 1 | `CHERRIES_REMOTE` | Working directory of the CLI |
+| 2 | `<worktree>/.config/cherries.toml` | Selected worktree's `.config/` |
+| 3 | `<main-worktree>/.config/cherries.toml` for a linked worktree | Main worktree's `.config/` |
+| 4 | User `config.toml` | Directory containing `config.toml` |
 
-`--repo DIR` selects the Git checkout. Otherwise lookup starts from the
-current directory. Outside Git, remote queries require an explicit
-`--project NAME`. `gc` can run with just a repository.
+`cherries -C DIR` uses DIR as the working directory for the whole command.
+Outside Git, remote queries require an explicit `--project NAME`.
+`gc --remote` can run with just a repository.
 
 A blank `CHERRIES_REMOTE` is invalid when selected. Local paths support
 `~` expansion. Cherries passes the resolved repository to Restic with `-r`.
 
 | Command | Repository and password file |
 | --- | --- |
-| `cherries list` | Local store. No archive settings are read. |
-| `cherries --remote list` | First configured repository. The user password file applies if the user setting wins and no password environment variable takes precedence. |
-| `cherries --remote /mnt/archive list` | Explicit repository. Both configuration files are skipped. |
-| `cherries push RUN` | Same lookup as a bare `--remote`. |
+| `cherries log` | Local store. No archive settings are read. |
+| `cherries log --remote` | First configured repository. The user password file applies if the user setting wins and no password environment variable takes precedence. |
+| `CHERRIES_REMOTE=/mnt/archive cherries log --remote` | Explicit repository. Both configuration files are skipped. |
+| `cherries push RUN` | Same lookup as `cherries log --remote`. |
 
 ## User settings
 
-The user file is `$XDG_CONFIG_HOME/cherries/config.toml`. If
+The user file is `$XDG_CONFIG_HOME/liblaf/cherries/config.toml`. If
 `XDG_CONFIG_HOME` is unset or empty, the path is
-`~/.config/cherries/config.toml`.
+`~/.config/liblaf/cherries/config.toml`.
 
-```toml title="~/.config/cherries/config.toml"
+```toml title="~/.config/liblaf/cherries/config.toml"
 [restic]
 remote = "~/cherries-archive"
 password-file = "restic-password"
@@ -57,17 +56,18 @@ uses the same paths with environment variables.
 
 ## Project settings
 
-A `cherries.toml` at the Git checkout root accepts just one key under
-`[restic]`.
+Create `.config/cherries.toml` at the root of the Git worktree. The
+project file accepts only `remote` under `[restic]`.
 
-```toml title="cherries.toml"
+```toml title=".config/cherries.toml"
 [restic]
-remote = "../shared-archive"
+remote = "../../shared-archive"
 ```
 
-This places the archive beside the checkout. A project file cannot set
-a password file on the reader's machine. A protected project archive
-requires a [Restic password variable](#password-sources).
+Relative paths start in `.config/`, so this example places the archive
+beside the worktree. A project file cannot set a password file on the
+reader's machine. A protected project archive requires a
+[Restic password variable](#password-sources).
 
 Both configuration files accept only `[restic]`. A top-level `remote`,
 a missing `remote` inside `[restic]`, unknown keys and blank values are
@@ -75,6 +75,12 @@ errors. An empty file supplies no setting. Invalid configuration stops
 lookup when Cherries reaches that file.
 
 ## Password sources
+
+Use an **absolute path** for `RESTIC_PASSWORD_FILE`. Restic runs some
+commands in the CLI's working directory and backs up each run from its
+own directory. A relative environment value can point to different files
+between commands. In [user settings](#user-settings), a relative
+`password-file` always resolves from the directory containing `config.toml`.
 
 | Priority | Condition | Result |
 | --- | --- | --- |
@@ -99,20 +105,22 @@ including `/run.yaml`. Cherries runs `restic backup .` from that directory.
 
 Experiment tags such as `reviewed` live in `run.yaml`. Cherries publishes
 a snapshot only after a successful backup. See [how Restic identifies
-a run](../design/cherries/storage.md#how-restic-identifies-a-run).
+a run](../explanation/storage.md#how-restic-identifies-a-run).
 
 Because Restic snapshot IDs are content-addressed and immutable, Cherries
-caches fetched `run.yaml` files under `$XDG_CACHE_HOME/cherries/restic/`
-(default `~/.cache/cherries/restic/`) and fetches cache misses concurrently
+caches fetched `run.yaml` files under `$XDG_CACHE_HOME/liblaf/cherries/restic/`
+(default `~/.cache/liblaf/cherries/restic/`) and fetches cache misses concurrently
 with `restic dump --no-lock`. Deleting the cache directory is always safe.
 
 ## Recording mode
 
 [`run`][liblaf.cherries.run] returns the value from `main` in both modes.
 By default, Cherries also records the experiment. The `Cherries saved`
-message gives the ID to use with [`cherries path`](../design/cherries/cli.md#show-path-and-verify).
+message gives the ID to use with [`cherries path`](cli.md#show-path-and-verify).
 
 Only the exact value `DEBUG=1` at startup disables recording. In debug
-mode Cherries skips Git checks, log capture, metric files and the run
+mode Cherries skips source capture, log capture, metric files and the run
 directory. Path helpers and step tracking remain active, so the script
-can still overwrite [working files](../design/cherries/storage.md#when-files-are-saved).
+can still overwrite [working files](../explanation/storage.md#when-files-are-saved).
+Using `input_from` still requires the upstream run in the local Git
+checkout's store and checks its selected outputs.

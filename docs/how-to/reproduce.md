@@ -11,7 +11,7 @@ the [midpoint calculation](../tutorials/README.md) and uv.
 
 ## Find the recorded source
 
-Choose the calculation to repeat from `cherries list`. Replace `RUN_ID`
+Choose the calculation to repeat from `cherries log`. Replace `RUN_ID`
 with its ID to verify the saved files and inspect the recorded source.
 
 ```bash
@@ -21,7 +21,7 @@ cherries show RUN_ID
 
 If verification fails, [restore a clean copy](restore.md) before continuing.
 Otherwise, find `source.base` in the manifest. Start from this commit even
-when `source.head` differs. The [saved patch](../design/cherries/storage.md#how-git-captures-the-source)
+when `source.head` differs. The [saved patch](../explanation/storage.md#how-git-captures-the-source)
 already includes changes committed on the branch.
 
 ## Recreate the code in a clean worktree
@@ -64,16 +64,22 @@ and objects too.
 
 ## Restore the inputs and compare outputs
 
-Copy the saved inputs into the new study. Check that `data/` is local
-to the worktree first. For a different experiment, also check `params`
-and any absolute paths. Cherries doesn't rewrite paths or apply saved
-settings to your script.
+The midpoint script reads only `points.csv`. Copy it into the new study
+after checking that `data/` is local to the worktree.
 
 ```bash
 study="$replay/exp/centroid"
 mkdir -p "$study/data"
-cp -R "$run_dir/inputs/." "$study/data/"
+cp "$run_dir/inputs/points.csv" "$study/data/"
 ```
+
+For other scripts, check `params` and `artifacts.inputs` before running.
+
+- For `input`, put each saved file where the script expects it. Check
+  absolute paths and any names changed with `name=`.
+- For `input_from`, pass the original producer IDs and any configured
+  digests. Linked worktrees share the run store. [Restore](restore.md)
+  any missing producer named by `from_run`.
 
 Run the calculation in a fresh environment using the restored lockfile.
 This records a new run in the shared store. For a trial without a new record, use

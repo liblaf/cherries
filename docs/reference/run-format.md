@@ -11,14 +11,15 @@ identifies a local record.
 | Entry script | `<study>/src/<script>.py` |
 | Working inputs and outputs | `<study>/data/` |
 | Working scratch files | `<study>/tmp/` |
-| Completed run | `<main-checkout>/cherries/runs/YYYY/mm/dd/<id>/` |
+| Completed run | `<main-worktree>/cherries/runs/YYYY/mm/dd/<id>/` |
 | Active or failed run | Same path with `.tmp` appended to the ID |
 
 The entry script sits directly in a directory named `src`. The
 [tutorial](../tutorials/README.md) uses `exp/centroid/src/10-run.py`.
 A dated study name such as `exp/2026/12/18/centroid` is optional.
 
-Linked Git worktrees share the main checkout's run store. The date in
+All checkouts in the same Git repository use the main worktree's run store.
+Each worktree keeps its own study files. The date in
 a run path comes from the original local date in `time.start`. Finishing
 after midnight or restoring in another time zone preserves that date.
 
@@ -33,20 +34,28 @@ These repository `.gitignore` entries cover studies under `exp/`.
 
 ### Path helpers
 
-Each helper returns an absolute, resolved path.
+Each helper returns an absolute path. Call `input`, `input_from` and
+`output` only inside `main` or between `start()` and `end()`.
 
 | Helper | Location | Capture |
 | --- | --- | --- |
-| [`input`][liblaf.cherries.input] before a run | `<study>/data/` (relative) or any external path | At the start of each recorded run of that script |
-| `input` during a run | `<study>/data/` (relative) or any external path | On first registration, before returning the path |
-| [`output`][liblaf.cherries.output] (active run only) | `<run>.tmp/outputs/` (synced to `<study>/data/` on publish; `<study>/data/` in `DEBUG=1`) | Indexed in place at `end()`, then synced back to `<study>/data/` |
+| [`input`][liblaf.cherries.input] | `<run>.tmp/inputs/<name>` | Copied on first registration from `<study>/data/` or an external path |
+| [`input_from`][liblaf.cherries.input_from] | `<run>.tmp/inputs/<producer-id>/<name>` | Copied from the producer's `outputs/` and checked on registration |
+| [`output`][liblaf.cherries.output] | `<run>.tmp/outputs/` | Indexed at `end()`, then synced to `<study>/data/` |
 | [`tmp`][liblaf.cherries.tmp] | `<study>/tmp/` | Never registered as an artifact |
 
 `output` and `tmp` create missing parent directories. Directory
 registrations include files recursively. For overlapping input
-registrations of the same source file, the first copy wins; distinct external
-sources with the same default basename require a distinct `name=` argument.
-`data/` may itself be a symlink. Copies use filesystem reflinks where supported.
+registrations of the same source file, the first copy wins. By default,
+`input` keeps the path relative to `data/` or uses the basename of an
+external file. Use `name=` to choose another path under `inputs/`.
+If a reader needs adjacent files, register the containing directory.
+Copies use filesystem reflinks where supported.
+
+In [debug mode](configuration.md#recording-mode), `input` and `input_from`
+read the originals and `output` writes directly to `<study>/data/`.
+Treat captured inputs as read-only. Paths inside `<run>.tmp/` move when
+the run finishes.
 
 ### Files inside a run
 
@@ -72,7 +81,7 @@ are invalid.
 | --- | --- |
 | `id` | Run ID. Writers generate a UUIDv7. Matches the directory name without any `.tmp` suffix. |
 | `version` | Nonempty string identifying the installed writer version. |
-| `project` | Nonempty string. Defaults to the repository name from Git `origin`. |
+| `project` | Repository name from Git `origin` at the start of recording. |
 | `name` | Display name. Defaults to the entry script's filename stem. |
 | `description` | Optional string. Clearing it removes the key. |
 | `tags` | List of strings for filtering and selection. |
@@ -82,14 +91,20 @@ are invalid.
 | `params` | Parameter mapping. [`run`][liblaf.cherries.run] saves the configuration's `model_dump(mode="json")` or `{}` without a configuration. [`start`][liblaf.cherries.start] accepts a mapping directly. |
 | `artifacts` | Separate `inputs` and `outputs` mappings keyed by relative file path. Each value contains a lowercase `sha256` digest and `size` in bytes. |
 
-At startup, `source` is already populated and `time.end` is `null`. The
-[directory suffix](../design/cherries/storage.md#what-a-tmp-directory-means)
-indicates completion. [`edit`](../design/cherries/cli.md#annotate-and-add-reports)
+At startup, `source` is already populated and `time.end` is `null`.
+Cherries derives [run status](../explanation/storage.md#what-a-tmp-directory-means)
+from the directory and its lock. It stores no status field in `run.yaml`.
+[`edit`](cli.md#annotate-and-add-reports)
 can change `name`, `description`, `tags` and `extras` after completion.
 
 Artifact paths use canonical relative POSIX paths with `/` separators
 and no `..` components. Directories contribute one entry per file. Empty
 directories have no entry. An empty file has `size: 0` and a digest.
+
+Only inputs registered with `input_from` carry `from_run`, the upstream
+run ID. Each such file has the key `<producer-id>/<output-path>`, so
+two producers can supply files with the same name. Logs are separate
+diagnostic files and contribute no lineage.
 
 ### Example manifest
 
@@ -132,7 +147,7 @@ Later edits during execution do not modify `source` or the files under `src/`.
 | --- | --- |
 | `source.entry` | Entry script's path relative to the worktree root |
 | `source.head` | Commit checked out at startup |
-| `source.base` | Result of `git merge-base HEAD refs/remotes/origin/HEAD`, required even with an explicit project name |
+| `source.base` | Result of `git merge-base HEAD refs/remotes/origin/HEAD` |
 | `src/diff.patch` | Binary-capable diff from `source.base` to the startup working tree, omitted when empty |
 
 The patch includes changes committed since the base, staged and unstaged
@@ -140,10 +155,10 @@ changes, deletions and untracked files that Git does not ignore. Cherries
 uses a temporary Git index and object directory. The user's staging area
 stays intact.
 
-The exclusions are `cherries/`, `exp/**/assets/`, `exp/**/data/` and
-`exp/**/tmp/`, even for committed changes since the base. Outside these
-paths, untracked files can enter the patch independently of artifact
-registration.
+Cherries excludes `cherries/`, `exp/**/assets/`, `exp/**/data/` and
+`exp/**/tmp/`, even for committed changes since the base. Keep code outside
+these reserved directories. Untracked files elsewhere can enter the patch
+independently of artifact registration.
 
 Dirty Git LFS files, dirty or unborn submodules and untracked nested Git
 repositories block capture. Clean LFS and submodule references require
@@ -172,13 +187,14 @@ changes it. JSONL encodes non-finite values as `"NaN"`, `"Infinity"` and
 `cherries verify RUN` checks the following conditions on a local record.
 
 - The manifest matches the schema, directory ID, start date and completion state.
-- All three log files exist. When source metadata is present, `src/` contains
-  the named entry script and at most one additional file, `diff.patch`.
+- All three log files exist, and `src/` contains the named entry script and at
+  most one additional file, `diff.patch`.
 - If `metrics.parquet` exists, its column names and types match the table above.
 - The files under `inputs/` and `outputs/` match the manifest exactly, including
   each path, byte count and SHA-256 digest. Symlinks and files with multiple
   hard links fail artifact verification.
 
 Only the registered inputs and outputs have content hashes in `run.yaml`.
-Verification does not compare source, logs, metrics or reports with earlier
-copies. It does not rerun the calculation.
+Verification checks the local copy of each input independently of the producer.
+It does not load upstream runs, compare source, logs, metrics or reports with
+earlier copies, or rerun the calculation.

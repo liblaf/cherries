@@ -1,5 +1,4 @@
 # Copyright (c) 2026 liblaf
-# ruff: noqa: EM101, EM102, TRY003
 """Non-invasive source.base, source.head, project, and diff.patch capture."""
 
 from __future__ import annotations
@@ -92,8 +91,8 @@ def root(path: Path) -> Path:
     ).resolve()
 
 
-def main_root(path: Path) -> Path:
-    """Return the main repository directory shared across all Git worktrees."""
+def roots(path: Path) -> tuple[Path, Path]:
+    """Return (worktree root, main worktree root) in a single Git query."""
     resolved = path.resolve()
     lines = _git(
         resolved,
@@ -107,7 +106,7 @@ def main_root(path: Path) -> Path:
         Path(os.fsdecode(line)).resolve() for line in lines
     )
     if git_dir == common_dir:
-        return toplevel
+        return toplevel, toplevel
     worktree = _git(
         resolved,
         "config",
@@ -118,8 +117,19 @@ def main_root(path: Path) -> Path:
         required=False,
     ).rstrip(b"\r\n")
     if worktree:
-        return (common_dir / os.fsdecode(worktree)).resolve()
-    return common_dir.parent if common_dir.name == ".git" else common_dir
+        return toplevel, (common_dir / os.fsdecode(worktree)).resolve()
+    if common_dir.name == ".git":
+        return toplevel, common_dir.parent
+    raise RuntimeError(
+        f"Cannot locate the main worktree for {toplevel}. "
+        f"If Git metadata is stored separately in {common_dir}, "
+        "set core.worktree to the main checkout's absolute path."
+    )
+
+
+def main_root(path: Path) -> Path:
+    """Find the main worktree without treating Git metadata as a checkout."""
+    return roots(path)[1]
 
 
 def _clean_submodule_head(path: Path, name: str) -> str:
@@ -194,7 +204,7 @@ def _project_from_url(url: str) -> str:
 
 
 def project(repo: Path) -> str:
-    """Extract the default project name from the repository's origin remote URL."""
+    """Extract the project name from the repository's origin remote URL."""
     repo = repo.resolve()
     url = _git(repo, "remote", "get-url", "origin", required=False).decode().strip()
     if not url:

@@ -1,5 +1,4 @@
 # Copyright (c) 2026 liblaf
-# ruff: noqa: EM101, EM102, TRY003
 """Ordinary files, safe YAML, reflinks, and Pydantic-validated run metadata."""
 
 from __future__ import annotations
@@ -12,18 +11,24 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Generator, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, override
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, override
 
 import polars as pl
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 from yaml.constructor import ConstructorError
 
-type Pathish = str | os.PathLike[str]
+if TYPE_CHECKING or yaml.__with_libyaml__:
+    from yaml import CSafeDumper as SafeDumper
+    from yaml import CSafeLoader as SafeLoader
+else:
+    from yaml import SafeDumper, SafeLoader
+
 ARTIFACT_ROLES = ("inputs", "outputs")
 METRIC_SCHEMA = {
     "key": pl.String,
@@ -44,9 +49,19 @@ _REFLINK_FALLBACK_ERRNOS = frozenset(
 )
 
 
-def is_valid_run_id(value: str) -> bool:
-    """Return whether value is a single safe directory name."""
+def is_safe_name(value: str) -> bool:
+    """Return whether value is a single safe path segment without traversal."""
     return is_valid_relpath(value) and "/" not in value
+
+
+def validate_run_id(value: str) -> str:
+    """Validate a manifest ID, excluding paths and temporary directory names."""
+    if not isinstance(value, str) or not is_safe_name(value) or value.endswith(".tmp"):
+        raise ValueError(f"Invalid run ID: {value}")
+    return value
+
+
+type RunId = Annotated[str, AfterValidator(validate_run_id)]
 
 
 def is_valid_relpath(value: str) -> bool:
@@ -78,13 +93,40 @@ class ArtifactEntry(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     size: int = Field(ge=0)
 
+    def check(self, path: Path) -> None:
+        """Compare one file to its recorded content."""
+        if identity(path) != (self.sha256, self.size):
+            raise ValueError(f"Artifact content mismatch: {path}")
+
+
+class InputEntry(ArtifactEntry):
+    """An input can identify a specific producing run."""
+
+    from_run: RunId | None = None
+
+    @field_validator("from_run")
+    @classmethod
+    def _non_null_from_run(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("from_run must be a run ID or omitted")
+        return value
+
+
+def _check_artifact_names(names: AbstractSet[str]) -> None:
+    """A file cannot also be a directory containing another artifact."""
+    for name in names:
+        if not is_valid_relpath(name):
+            raise ValueError(f"Invalid artifact name: {name}")
+        if any(parent.as_posix() in names for parent in PurePosixPath(name).parents):
+            raise ValueError(f"Artifact file/directory conflict: {name}")
+
 
 class Artifacts(BaseModel):
     """Input and output artifact manifests for a run."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    inputs: dict[str, ArtifactEntry]
+    inputs: dict[str, InputEntry]
     outputs: dict[str, ArtifactEntry]
 
     @field_validator("inputs", "outputs")
@@ -92,13 +134,7 @@ class Artifacts(BaseModel):
     def _valid_non_conflicting(
         cls, entries: dict[str, ArtifactEntry]
     ) -> dict[str, ArtifactEntry]:
-        for name in entries:
-            if not is_valid_relpath(name):
-                raise ValueError(f"Invalid artifact name: {name}")
-            if any(
-                parent.as_posix() in entries for parent in PurePosixPath(name).parents
-            ):
-                raise ValueError(f"Artifact file/directory conflict: {name}")
+        _check_artifact_names(entries.keys())
         return entries
 
 
@@ -141,9 +177,9 @@ class SourceMeta(BaseModel):
 class RunMeta(BaseModel):
     """Schema for run.yaml."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    id: str = Field(min_length=1)
+    id: RunId
     version: str = Field(min_length=1)
     project: str = Field(min_length=1)
     name: str
@@ -151,16 +187,9 @@ class RunMeta(BaseModel):
     tags: list[str]
     extras: dict[str, Any]
     time: RunTime
-    source: SourceMeta | None
+    source: SourceMeta
     params: dict[str, Any]
     artifacts: Artifacts
-
-    @field_validator("id")
-    @classmethod
-    def _valid_id(cls, value: str) -> str:
-        if not is_valid_run_id(value) or value.endswith(".tmp"):
-            raise ValueError(f"Invalid run ID: {value}")
-        return value
 
     @field_validator("description")
     @classmethod
@@ -201,8 +230,7 @@ def run_directory(
 ) -> Path:
     """Partition a run by its recorded local start date, without conversion."""
     _check_timestamp(start_time)
-    if not is_valid_run_id(run_id):
-        raise ValueError(f"Invalid run ID: {run_id}")
+    validate_run_id(run_id)
     day = runs_dir / start_time[:4] / start_time[5:7] / start_time[8:10]
     if day.resolve() != day:
         raise ValueError(f"Run partition contains a symlink: {day}")
@@ -210,17 +238,27 @@ def run_directory(
 
 
 @contextmanager
-def lock_run(directory: Path) -> Generator[None]:
-    """Keep cleanup from removing a live run. The lock dies with the process."""
+def _lock_directory(directory: Path, flags: int) -> Generator[None]:
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, flags)
         except BlockingIOError as error:
             raise BlockingIOError(f"Run is in use: {directory}") from error
         yield
     finally:
         os.close(fd)
+
+
+def lock_run(directory: Path, *, shared: bool = False) -> AbstractContextManager[None]:
+    """Probe or claim a single run without waiting for its writer."""
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    return _lock_directory(directory, mode | fcntl.LOCK_NB)
+
+
+def lock_store(root: Path, *, shared: bool = False) -> AbstractContextManager[None]:
+    """Serialize pruning with input registration and publication across worktrees."""
+    return _lock_directory(root, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
 
 
 @contextmanager
@@ -236,7 +274,7 @@ def _atomic_write(path: Path) -> Generator[BinaryIO]:
         temporary.unlink(missing_ok=True)
 
 
-def _files_to_copy(source: Path, destination: Path) -> Iterator[tuple[Path, Path]]:
+def files_to_copy(source: Path, destination: Path) -> Iterator[tuple[Path, Path]]:
     """Resolve links and omit empty directories while walking a source tree."""
     ancestors: set[tuple[int, int]] = set()
 
@@ -260,12 +298,12 @@ def _files_to_copy(source: Path, destination: Path) -> Iterator[tuple[Path, Path
             yield from visit(child, dst / child.name)
         ancestors.remove(key)
 
-    yield from visit(source.resolve(strict=True), destination)
+    yield from visit(source.resolve(), destination)
 
 
 def copy(source: Path, destination: Path) -> Path:
     """Copy a script or report, preferring reflinks where available."""
-    files = list(_files_to_copy(source, destination))
+    files = list(files_to_copy(source, destination))
     if not files:
         raise ValueError(f"Source directory contains no files: {source}")
     for src, dst in files:
@@ -283,7 +321,7 @@ def _copy_file(source: Path, destination: Path) -> None:
             shutil.copyfileobj(original, output)
 
 
-class _RunLoader(yaml.SafeLoader):
+class _RunLoader(SafeLoader):
     """Reject duplicate keys before one artifact or tag can mask another."""
 
     @override
@@ -321,8 +359,8 @@ def read_yaml(path: Path) -> dict[str, Any]:
 
 
 def dump_yaml(data: Mapping[str, Any]) -> str:
-    text: str = yaml.safe_dump(
-        dict(data), allow_unicode=True, sort_keys=False, indent=2
+    text: str = yaml.dump(
+        dict(data), Dumper=SafeDumper, allow_unicode=True, sort_keys=False
     )
     return text
 
@@ -347,72 +385,81 @@ def empty_artifacts() -> dict[str, dict[str, dict[str, Any]]]:
     return {role: {} for role in ARTIFACT_ROLES}
 
 
+def artifact_paths(path: Path) -> Iterator[Path]:
+    """Walk an artifact file or tree without following links."""
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        for child in path.iterdir():
+            yield from artifact_paths(child)
+    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        yield path
+    elif stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"Symlink in local artifacts: {path}")
+    else:
+        raise ValueError(f"Expected an independent artifact file: {path}")
+
+
 def artifact_files(directory: Path) -> dict[str, Path]:
     """Index independent regular files, surfacing traversal errors and links."""
-
-    def visit(parent: Path) -> Iterator[Path]:
-        for path in parent.iterdir():
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                yield from visit(path)
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                yield path
-            elif stat.S_ISLNK(info.st_mode):
-                raise ValueError(f"Symlink in local artifacts: {path}")
-            else:
-                raise ValueError(f"Expected an independent artifact file: {path}")
-
     try:
         mode = directory.lstat().st_mode
     except FileNotFoundError:
         return {}
     if not stat.S_ISDIR(mode):
         raise ValueError(f"Local artifact roles must be directories: {directory}")
-    return {path.relative_to(directory).as_posix(): path for path in visit(directory)}
-
-
-def _check_artifact_conflict(entries: Mapping[str, Any], name: str) -> None:
-    prefix = f"{name}/"
-    if any(
-        parent.as_posix() in entries for parent in PurePosixPath(name).parents
-    ) or any(key.startswith(prefix) for key in entries):
-        raise ValueError(f"Artifact file/directory conflict: {name}")
+    return {
+        path.relative_to(directory).as_posix(): path
+        for path in artifact_paths(directory)
+    }
 
 
 def copy_input(
-    source: Path,
-    logical: str,
+    files: Mapping[str, Path],
     directory: Path,
     entries: dict[str, dict[str, Any]],
     sources: dict[str, Path],
+    *,
+    upstream: RunMeta | None = None,
 ) -> None:
-    """Copy an input file or directory into `inputs/<logical>`, rejecting collisions."""
-    destination = directory / logical
-    for src, dst in _files_to_copy(source, destination):
-        name = dst.relative_to(directory).as_posix()
-        if not is_valid_relpath(name):
-            raise ValueError(f"Invalid artifact name: {name}")
-        if name in entries:
-            if sources.get(name) != src:
-                raise ValueError(
-                    f"Input artifact conflict for {name!r}: "
-                    f"{sources.get(name)} vs {src} (specify a distinct name=)"
-                )
-            continue
-        _check_artifact_conflict(entries, name)
-        _copy_file(src, dst)
-        digest, size = identity(dst)
-        entries[name] = {"sha256": digest, "size": size}
-        sources[name] = src
+    """Capture one selection. A rejected file rolls back only this selection."""
+    producer = upstream.id if upstream else None
+    prefix = f"{producer}/" if producer else ""
+    _check_artifact_names(entries.keys() | {prefix + key for key in files})
+    added: dict[str, dict[str, Any]] = {}
+    origins: dict[str, Path] = {}
+    with ExitStack() as rollback:
+        for logical, src in files.items():
+            name = prefix + logical
+            if name in entries:
+                if sources[name] != src or entries[name].get("from_run") != producer:
+                    raise ValueError(
+                        f"Input artifact conflict for {name!r}: "
+                        f"{sources[name]} vs {src} (specify a distinct name=)"
+                    )
+                continue
+            dst = directory / name
+            _copy_file(src, dst)
+            rollback.callback(dst.unlink, missing_ok=True)
+            if upstream is None:
+                digest, size = identity(dst)
+                added[name] = {"sha256": digest, "size": size}
+            else:
+                output = upstream.artifacts.outputs[logical]
+                output.check(dst)
+                added[name] = {**output.model_dump(), "from_run": producer}
+            origins[name] = src
+        rollback.pop_all()
+    entries.update(added)
+    sources.update(origins)
 
 
-def prune_empty_tree(directory: Path) -> None:
+def prune_empty_children(directory: Path) -> None:
     """Remove empty subdirectories bottom-up, and directory itself if empty."""
     if not directory.is_dir() or directory.is_symlink():
         return
     for child in list(directory.iterdir()):
         if child.is_dir() and not child.is_symlink():
-            prune_empty_tree(child)
+            prune_empty_children(child)
     try:
         directory.rmdir()
     except OSError as error:
@@ -420,50 +467,44 @@ def prune_empty_tree(directory: Path) -> None:
             raise
 
 
+def prune_empty_parents(directory: Path, boundary: Path) -> None:
+    """Remove empty ancestor directories inside boundary, leaving boundary intact."""
+    while directory != boundary and directory.is_relative_to(boundary):
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if error.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                break
+            raise
+        directory = directory.parent
+
+
 def index_outputs(
     outputs_dir: Path,
-    targets: Iterable[Path],
-) -> tuple[dict[str, dict[str, Any]], list[Path]]:
-    """Hash registered files written directly inside `outputs_dir`."""
-    entries: dict[str, dict[str, Any]] = {}
-    missing: list[Path] = []
-
-    def record_file(path: Path) -> None:
-        name = path.relative_to(outputs_dir).as_posix()
-        if not is_valid_relpath(name):
-            raise ValueError(f"Invalid artifact name: {name}")
-        if name in entries:
-            return
-        digest, size = identity(path)
-        entries[name] = {"sha256": digest, "size": size}
-
-    def visit(path: Path) -> None:
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"Symlink in local artifacts: {path}")
-        if stat.S_ISDIR(info.st_mode):
-            for child in sorted(path.iterdir()):
-                visit(child)
-            return
-        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            record_file(path)
-            return
-        raise ValueError(f"Expected an independent artifact file: {path}")
-
-    for target in sorted(targets):
-        try:
-            target.lstat()
-        except FileNotFoundError:
-            missing.append(target)
-            continue
-        visit(target)
-
-    actual = artifact_files(outputs_dir)
-    unregistered = sorted(actual.keys() - entries.keys())
+    targets: set[Path],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Hash registered files and list missing outputs by their declared names."""
+    files = artifact_files(outputs_dir)
+    unregistered = sorted(
+        name
+        for name, path in files.items()
+        if path not in targets and targets.isdisjoint(path.parents)
+    )
     if unregistered:
         raise ValueError("Unregistered files in outputs: " + ", ".join(unregistered))
-    prune_empty_tree(outputs_dir)
-    return dict(sorted(entries.items())), missing
+    missing = sorted(
+        target.relative_to(outputs_dir).as_posix()
+        for target in targets
+        if not target.exists()
+    )
+    entries = {}
+    for name, path in sorted(files.items()):
+        digest, size = identity(path)
+        entries[name] = {"sha256": digest, "size": size}
+    prune_empty_children(outputs_dir)
+    return entries, missing
 
 
 def _check_sync_target(data_dir: Path, name: str) -> Path:
@@ -503,6 +544,4 @@ def validate_metadata(
         raise ValueError(f"Run ID mismatch: expected {expected_run_id}")
     if not unfinished and meta.time.end is None:
         raise ValueError("Completed run has no time.end")
-    if not unfinished and meta.source is None:
-        raise ValueError("Completed run has no source metadata")
     return meta

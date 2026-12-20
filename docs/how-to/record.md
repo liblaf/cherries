@@ -36,7 +36,7 @@ value
 8
 ```
 
-Cherries [saves uncommitted changes](../design/cherries/storage.md#how-git-captures-the-source),
+Cherries [saves uncommitted changes](../explanation/storage.md#how-git-captures-the-source),
 including untracked files that Git doesn't ignore. Keep private files
 outside the checkout and [ignore generated files](../reference/run-format.md#directory-layout).
 
@@ -47,17 +47,20 @@ to [`cherries.run`][liblaf.cherries.run]. If your function returns a
 value, you get that same value back from `cherries.run(main)`.
 
 ```python title="exp/filter/src/select-rows.py"
+from pathlib import Path
+
 import polars as pl
 
 from liblaf import cherries
 
 
 class Config(cherries.BaseConfig):
+    readings: Path = Path("readings.csv")
     minimum: int = 4
 
 
 def main(cfg: Config) -> None:
-    readings = pl.read_csv(cherries.input("readings.csv"))
+    readings = pl.read_csv(cherries.input(cfg.readings))
     selected = readings.filter(pl.col("value") >= cfg.minimum)
     selected.write_csv(cherries.output("selected.csv"))
     cherries.log_metric("rows", selected.height)
@@ -67,24 +70,25 @@ if __name__ == "__main__":
     cherries.run(main)
 ```
 
-- Give the [configuration][liblaf.cherries.BaseConfig] fields defaults.
-  `BaseConfig` inherits from `pydantic_settings.BaseSettings` (supporting
-  kebab-case CLI flags with `--flag`/`--no-flag` booleans as well as standard
-  `BaseSettings` environment-variable loading): `cherries.run(main)`
-  parses CLI flags into it before recording starts and saves finite
-  JSON-compatible values in `params`. Pass an explicit
-  `config=` to skip CLI parsing, or use `def main() -> None:` when no config is
-  needed.
-- Read from `cherries.input` (relative to `<study>/data/` or any external path,
-  with optional `name=`) and write inside `main` to `cherries.output` (which
-  isolates outputs in `<run>.tmp/outputs/` and syncs them back to `<study>/data/`
-  on completion). Keep inputs unchanged during the run and close all outputs
-  before returning. Use `cherries.tmp("preview.csv")` for a scratch file you can
-  discard.
-- Call [`cherries.active_run`][liblaf.cherries.active_run] inside a run (or use
-  `with cherries.start() as run:`) to access `run.id` and `run.dir`, and
-  [`cherries.get_run`][liblaf.cherries.get_run] to inspect saved local runs in
-  Python.
+Keep paths in the [configuration][liblaf.cherries.BaseConfig] and register
+files inside `main`. For example, passing `--readings other.csv` selects
+`data/other.csv`. Cherries records that file even if the default
+`readings.csv` doesn't exist.
+
+- `BaseConfig` reads environment variables and kebab-case CLI flags, including
+  `--flag` and `--no-flag` for booleans. Cherries saves the resolved settings in
+  `params`. Pass `config=` to skip CLI parsing or use `def main() -> None:`
+  when no configuration is needed.
+- Use `cherries.input` for a path relative to `<study>/data/` or an external
+  file. Read the returned copy and leave it unchanged. For an output from a
+  specific run, [use `cherries.input_from`](lineage.md#use-a-saved-output-in-another-experiment).
+- Write to `cherries.output` and close the file before returning. Cherries
+  saves it in the run and copies it back to `<study>/data/` on completion.
+  [Other working files stay in place](../explanation/storage.md#when-files-are-saved).
+  Use `cherries.tmp("preview.csv")` for a scratch file you can discard.
+- For later use, keep [`cherries.active_run().id`][liblaf.cherries.active_run].
+  Paths returned by `input` and `output` move when the run finishes.
+  [`cherries.get_run(run_id).dir`][liblaf.cherries.get_run] locates the saved files.
 - Use [`log_metric`][liblaf.cherries.log_metric] for a measured number.
   For iterative calculations, pass `step=...` to identify the iteration.
 
@@ -119,7 +123,7 @@ Later, you can find runs by their cutoff even if you don't remember
 the run ID.
 
 ```bash
-cherries list --param 'minimum=4'
+cherries log --param 'minimum=4'
 ```
 
 Use `cherries show RUN_ID` to see the settings under `params`.
@@ -134,11 +138,11 @@ DEBUG=1 python exp/filter/src/select-rows.py
 ```
 
 Only `8` remains in `exp/filter/data/selected.csv`. The saved copy still
-contains `4` and `8`, and `cherries list` shows no new run.
+contains `4` and `8`, and `cherries log` shows no new run.
 
 ## Troubleshoot Git errors
 
-Cherries uses the [history of your project](../design/cherries/storage.md#how-git-captures-the-source)
+Cherries uses the [history of your project](../explanation/storage.md#how-git-captures-the-source)
 to record the code behind a run. A checkout of a repository with a first
 commit on its default branch usually has everything Cherries needs.
 
@@ -159,3 +163,8 @@ the remote which branch is the default and updates your local pointer.
 **No common ancestor.** Check that `origin` points to the right repository.
 In a shallow checkout, use `git fetch --unshallow origin` to get the missing
 history.
+
+**Cannot locate the main worktree.** If you used `--separate-git-dir`, a
+linked worktree may only know where Git keeps its metadata. Set Git's
+`core.worktree` to the absolute path of the main checkout so all worktrees
+can find the same [run store](../reference/run-format.md#directory-layout).

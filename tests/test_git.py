@@ -615,6 +615,14 @@ def test_main_root_handles_submodules_and_separate_git_dir(tmp_path: Path) -> No
         str(sep),
     )
     assert _git.main_root(sep) == sep.resolve()
+    (sep / "study.py").write_text("pass\n")
+    commit(sep)
+    linked = tmp_path / "linked"
+    git(sep, "worktree", "add", "--detach", str(linked))
+    with pytest.raises(RuntimeError, match=r"core\.worktree"):
+        _git.main_root(linked)
+    git(sep, "config", "core.worktree", str(sep))
+    assert _git.main_root(linked) == _git.main_root(sep) == sep.resolve()
 
 
 def test_replacing_tracked_directory_with_clean_submodule_succeeds(

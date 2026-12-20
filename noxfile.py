@@ -1,4 +1,6 @@
 # Copyright (c) 2026 liblaf
+import os
+
 import nox
 
 nox.options.default_venv_backend = "uv"
@@ -16,7 +18,8 @@ def _pytest(s: nox.Session, *args: str, resolution: str) -> None:
         "test",
         env={"UV_RESOLUTION": resolution},
     )
-    s.run("pytest", *args, *s.posargs, success_codes=[0, 5])
+    # Keep --cov last so it cannot consume a positional test path as its source.
+    s.run("pytest", *s.posargs, *args)
 
 
 @nox.session(tags=["bench"], default=False)
@@ -33,4 +36,19 @@ def bench(s: nox.Session) -> None:
     ],
 )
 def test(s: nox.Session, resolution: str) -> None:
+    # Exercise the minimum supported Restic in one CI job. Other environments
+    # can run the local-only suite without Go or Restic.
+    if (
+        os.getenv("GITHUB_ACTIONS") == "true"
+        and s.python == PYTHON_VERSIONS[-1]
+        and resolution == "highest"
+    ):
+        s.run_install(
+            "go",
+            "install",
+            "github.com/restic/restic/cmd/restic@v0.17.0",
+            env={"GOBIN": s.bin},
+            external=True,
+        )
+        s.run("restic", "version")
     _pytest(s, "--cov", resolution=resolution)
