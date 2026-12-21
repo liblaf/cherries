@@ -9,6 +9,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Conventional Changelog](https://github.com/conventional-changelog/conventional-changelog-config-spec/blob/master/versions/2.2.0/README.md),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v10.0.0](https://github.com/liblaf/cherries/releases/tag/v10.0.0) - 2026-12-21
+
+### 💥 BREAKING CHANGES
+
+- **\[breaking\]** track input provenance and unify run history with cherries log - [840c131](https://github.com/liblaf/cherries/commit/840c131fc7813716b2cbfde5854366780b990d8c) by [@liblaf](https://github.com/liblaf)
+
+### ✨ Features
+
+- **\[breaking\]** track input provenance and unify run history with cherries log - [840c131](https://github.com/liblaf/cherries/commit/840c131fc7813716b2cbfde5854366780b990d8c) by [@liblaf](https://github.com/liblaf)
+
+### 🐛 Bug Fixes
+
+- preserve run metrics when output validation fails - [c56fb5a](https://github.com/liblaf/cherries/commit/c56fb5a1a6a984a7a125a6f0b25e5f20946ea35c) by [@liblaf](https://github.com/liblaf)
+
+### ✅ Tests
+
+- disable color output in Python subprocesses - [c3a948c](https://github.com/liblaf/cherries/commit/c3a948ca23afc87b339c7be8ece296348f581d86) by [@liblaf](https://github.com/liblaf)
+
+### ❤️ Contributors
+
+- [@liblaf](https://github.com/liblaf)
+
 ## [v9.0.0](https://github.com/liblaf/cherries/releases/tag/v9.0.0) - 2026-12-20
 
 ### 💥 BREAKING CHANGES
@@ -21,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ❤️ Contributors
 
+- [@liblaf-ci\[bot\]](https://github.com/apps/liblaf-ci) made their first contribution in [\#217](https://github.com/liblaf/cherries/pull/217)
 - [@liblaf](https://github.com/liblaf)
 - [@renovate\[bot\]](https://github.com/apps/renovate)
 
