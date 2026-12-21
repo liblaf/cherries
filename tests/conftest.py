@@ -21,7 +21,14 @@ needs_restic = pytest.mark.skipif(
 
 def python_env() -> dict[str, str]:
     source = Path(__file__).resolve().parents[1] / "src"
-    return {**os.environ, "PYTHONPATH": str(source), "PYTHON_COLORS": "0"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(source),
+        "NO_COLOR": "1",
+        "PYTHON_COLORS": "0",
+    }
+    env.pop("FORCE_COLOR", None)
+    return env
 
 
 def git(repo: Path, *args: str) -> str:
