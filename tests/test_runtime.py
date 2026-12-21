@@ -872,7 +872,9 @@ def forbidden(*args, **kwargs):
     raise AssertionError("debug attempted recording")
 
 _runtime._git.root = forbidden
+_runtime._git.roots = forbidden
 _runtime._git.main_root = forbidden
+_runtime._git.project = forbidden
 _runtime._git.capture = forbidden
 _logs.capture = forbidden
 _runtime.copy_input = forbidden
@@ -1581,6 +1583,7 @@ def test_end_logs_unregistered_outputs_before_raising(repo: Path) -> None:
 from liblaf import cherries
 
 cherries.start()
+cherries.log_metric("loss", 0.5)
 out = cherries.output("registered.txt")
 out.write_text("ok")
 (out.parent / "stray.txt").write_text("unregistered")
@@ -1590,6 +1593,8 @@ with pytest.raises(ValueError, match="Unregistered files"):
     )
     (failed,) = LocalStore(repo).runs(status=cherries.RunStatus.FAILED)
     assert "stray.txt" in (failed.dir / "logs/stderr.log").read_text()
+    assert not (failed.dir / "metrics.jsonl").exists()
+    assert pl.read_parquet(failed.dir / "metrics.parquet")["key"].to_list() == ["loss"]
     assert not (repo / "exp/2026/11/15/example/data/registered.txt").exists()
 
 
@@ -1846,6 +1851,7 @@ with cherries.start() as run:
     with pytest.raises(ValueError, match="Artifact content mismatch"):
         cherries.input_from("producer", "pack")
     assert keep.read_text() == "keep"
+    assert not (run.dir / "inputs/producer/pack").exists()
     assert list(cherries.get_run(run.dir).metadata["artifacts"]["inputs"]) == ["producer/keep"]
 cherries.get_run(run.id).verify()
 """,

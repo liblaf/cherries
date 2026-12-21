@@ -141,9 +141,7 @@ def _parse_snapshot(item: Mapping[str, Any]) -> Snapshot:
     short_id = item.get("short_id")
     return Snapshot(
         snapshot_id=snapshot_id,
-        short_id=short_id
-        if isinstance(short_id, str) and short_id
-        else snapshot_id[:8],
+        short_id=short_id if isinstance(short_id, str) else "",
         time=datetime.fromisoformat(item["time"]),
         project=_extract_tag(item["tags"], _PROJECT_PREFIX),
         run_id=_extract_tag(item["tags"], _RUN_PREFIX),
@@ -551,11 +549,9 @@ class ResticStore:
         metadata = {rid: by_id[snap.snapshot_id] for rid, snap in latest.items()}
         return metadata, latest, all_snaps
 
-    def lineage(
-        self, runs: Sequence[str] = (), *, tags: Sequence[str] = ()
-    ) -> list[dict[str, Any]]:
+    def lineage(self, runs: Sequence[str]) -> list[dict[str, Any]]:
         metadata, _, _ = self._all_metadata()
-        return lineage_records(metadata, runs, tags)
+        return lineage_records(metadata, runs)
 
     def prune(
         self,

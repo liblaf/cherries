@@ -327,7 +327,7 @@ def start(
         extras: Optional freeform extras mapping serialized into `run.yaml`.
 
     Returns:
-        Active run handle with `id`, `dir`, `status` and context-manager support.
+        Active run handle with `id`, `dir`, `status`, `debug` and context-manager support.
 
     Raises:
         RuntimeError: If a run is already active, not running from a script
@@ -407,9 +407,6 @@ def _save_record(current: _Run, *, publish: bool) -> dict[str, dict[str, Any]]:
     # Persist time.end before indexing outputs so end time excludes hashing.
     current.metadata["time"]["end"] = now()
     write_yaml(current.directory / "run.yaml", current.metadata)
-    outputs_dir = current.directory / "outputs"
-    output_entries, missing = index_outputs(outputs_dir, current.outputs)
-    current.metadata["artifacts"]["outputs"] = output_entries
     if current.metrics is not None:
         current.metrics.close()
         current.metrics = None
@@ -421,6 +418,9 @@ def _save_record(current: _Run, *, publish: bool) -> dict[str, dict[str, Any]]:
             list(METRIC_SCHEMA),
         ).sink_parquet(current.directory / "metrics.parquet")
         path.unlink()
+    outputs_dir = current.directory / "outputs"
+    output_entries, missing = index_outputs(outputs_dir, current.outputs)
+    current.metadata["artifacts"]["outputs"] = output_entries
     validate_metadata(
         current.metadata,
         expected_run_id=current.run_id,

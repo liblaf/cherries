@@ -12,7 +12,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from enum import StrEnum
 from functools import cached_property
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import polars as pl
@@ -122,14 +122,14 @@ def _verify_artifacts(directory: Path, artifacts: Artifacts) -> None:
 
 def _verify_source(directory: Path, entry: str) -> None:
     src_dir = directory / "src"
-    if src_dir.is_symlink() or not src_dir.is_dir():
+    if not src_dir.is_dir(follow_symlinks=False):
         raise ValueError(f"Expected entry script in {src_dir}")
     script_name = Path(entry).name
     script = src_dir / script_name
-    if script.is_symlink() or not script.is_file():
+    if not script.is_file(follow_symlinks=False):
         raise ValueError(f"Missing entry script in {src_dir}: {script_name}")
     patch = src_dir / "diff.patch"
-    if patch.is_symlink() or (patch.exists() and not patch.is_file()):
+    if patch.exists(follow_symlinks=False) and not patch.is_file(follow_symlinks=False):
         raise ValueError(f"Invalid diff.patch: {patch}")
     extra = sorted(
         p.name for p in src_dir.iterdir() if p.name not in {script_name, "diff.patch"}
@@ -140,11 +140,11 @@ def _verify_source(directory: Path, entry: str) -> None:
 
 def _verify_logs(directory: Path) -> None:
     logs_dir = directory / "logs"
-    if logs_dir.is_symlink() or not logs_dir.is_dir():
+    if not logs_dir.is_dir(follow_symlinks=False):
         raise ValueError(f"Missing logs directory: {directory}")
     for name in ("stdout.log", "stderr.log", "root.log"):
         log_file = logs_dir / name
-        if log_file.is_symlink() or not log_file.is_file():
+        if not log_file.is_file(follow_symlinks=False):
             raise ValueError(f"Missing logs/{name}: {directory}")
 
 
@@ -158,10 +158,11 @@ def verify_run(
     meta = verify_run_metadata(directory, runs_dir, check_path=check_path)
     _verify_logs(directory)
     metrics = directory / "metrics.parquet"
-    if metrics.is_symlink() or (metrics.exists() and not metrics.is_file()):
-        raise ValueError(f"Unexpected metric file: {metrics}")
-    if metrics.exists() and dict(pl.read_parquet_schema(metrics)) != METRIC_SCHEMA:
-        raise ValueError(f"Unexpected metric schema: {metrics}")
+    if metrics.exists(follow_symlinks=False):
+        if not metrics.is_file(follow_symlinks=False):
+            raise ValueError(f"Unexpected metric file: {metrics}")
+        if dict(pl.read_parquet_schema(metrics)) != METRIC_SCHEMA:
+            raise ValueError(f"Unexpected metric schema: {metrics}")
     _verify_source(directory, meta.source.entry)
     _verify_artifacts(directory, meta.artifacts)
     return meta
@@ -267,8 +268,6 @@ def select_ids(
     records: Mapping[str, Mapping[str, Any]],
     explicit_ids: Sequence[str],
     tags: Sequence[str],
-    *,
-    allow_empty: bool = False,
 ) -> set[str]:
     """Select explicit runs and runs matching every requested tag."""
     if not explicit_ids and not tags:
@@ -284,7 +283,7 @@ def select_ids(
             for run_id, data in records.items()
             if all(tag in data["tags"] for tag in tags)
         }
-        if not tagged and not allow_empty:
+        if not tagged:
             raise ValueError(f"No runs matched --tag: {', '.join(tags)}")
         seeds.update(tagged)
     return seeds
@@ -293,12 +292,12 @@ def select_ids(
 def lineage_records(
     records: Mapping[str, dict[str, Any]],
     explicit_ids: Sequence[str],
-    tags: Sequence[str],
 ) -> list[dict[str, Any]]:
     """List the selected runs and their dependencies, newest first."""
-    seeds = select_ids(records, explicit_ids, tags, allow_empty=True)
+    if not explicit_ids:
+        raise ValueError("Specify at least one run ID")
     missing: set[str] = set()
-    selected = resolve_lineage(records, seeds, missing=missing)
+    selected = resolve_lineage(records, explicit_ids, missing=missing)
     for run_id in sorted(missing):
         _logger.warning("Missing upstream run %s", run_id)
     return [records[rid] for rid in sorted(selected, reverse=True)]
@@ -536,14 +535,9 @@ class LocalStore:
         selected = select_ids(metadata, self._completed_ids(runs, completed), tags)
         return [completed[run_id] for run_id in sorted(selected)]
 
-    def lineage(
-        self,
-        runs: Sequence[str | Path] = (),
-        *,
-        tags: Sequence[str] = (),
-    ) -> list[dict[str, Any]]:
+    def lineage(self, runs: Sequence[str | Path]) -> list[dict[str, Any]]:
         completed, metadata = self._completed()
-        return lineage_records(metadata, self._completed_ids(runs, completed), tags)
+        return lineage_records(metadata, self._completed_ids(runs, completed))
 
     def prune(
         self,
@@ -701,9 +695,10 @@ class Run:
                 data["description"] = description
             if clear_description:
                 data.pop("description", None)
+            removed = set(remove_tags)
             data["tags"] = list(
                 dict.fromkeys(
-                    [*(t for t in data["tags"] if t not in remove_tags), *add_tags]
+                    [*(t for t in data["tags"] if t not in removed), *add_tags]
                 )
             )
             data["extras"].update(extras or {})
@@ -735,11 +730,12 @@ class Run:
                 destination conflicts with a symlink or file/directory type.
         """
         require_finished(self._dir)
-        logical = Path(target)
-        is_mutable = (
-            len(logical.parts) >= 2 and logical.parts[0] in {"assets", "reports"}
-        ) or target in {"README.md", "README.html"}
-        if not is_valid_relpath(target) or not is_mutable:
+        logical = PurePosixPath(target)
+        is_mutable = is_valid_relpath(target) and (
+            (len(logical.parts) >= 2 and logical.parts[0] in {"assets", "reports"})
+            or target in {"README.md", "README.html"}
+        )
+        if not is_mutable:
             raise ValueError(
                 f"Execution files are fixed or target is invalid: {target}"
             )

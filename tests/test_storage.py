@@ -326,12 +326,11 @@ def test_lineage_and_prune_follow_artifact_chain_and_ignore_empty_files(
     make_run(store, "run-dead", outputs={"empty.txt": b"", "trash.vtu": garbage})
     pending = make_run(store, "run-wip", unfinished=True)
 
-    assert [m["id"] for m in store.lineage(tags=["selected"])] == [
+    assert [m["id"] for m in store.lineage(["run-c"])] == [
         "run-c",
         "run-b",
         "run-a",
     ]
-    assert store.lineage(tags=["nonexistent"]) == []
     with pytest.raises(ValueError, match="No runs matched"):
         store.prune(tags=["nonexistent"])
     with pytest.raises(ValueError, match="No runs matched"):

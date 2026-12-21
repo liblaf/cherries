@@ -439,6 +439,7 @@ def copy_input(
                 continue
             dst = directory / name
             _copy_file(src, dst)
+            rollback.callback(prune_empty_parents, dst.parent, directory)
             rollback.callback(dst.unlink, missing_ok=True)
             if upstream is None:
                 digest, size = identity(dst)
@@ -455,10 +456,10 @@ def copy_input(
 
 def prune_empty_children(directory: Path) -> None:
     """Remove empty subdirectories bottom-up, and directory itself if empty."""
-    if not directory.is_dir() or directory.is_symlink():
+    if not directory.is_dir(follow_symlinks=False):
         return
     for child in list(directory.iterdir()):
-        if child.is_dir() and not child.is_symlink():
+        if child.is_dir(follow_symlinks=False):
             prune_empty_children(child)
     try:
         directory.rmdir()

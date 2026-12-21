@@ -54,10 +54,9 @@ dynamic = ["version"]
 cherries = "liblaf.cherries._cli:main"
 
 [dependency-groups]
-build = ["check-wheel-contents>=0.6", "twine>=7"]
+ci = ["coverage>=7", "nox>=2026"]
 docs = ["griffe-fieldz>=0.5", "griffe-pydantic>=1", "griffe-warnings-deprecated>=1", "mkdocstrings[python]>=1", "zensical>=0.1"]
 lint = ["import-linter>=2", "ruff>=0.17", "ty>=1"]
-nox = ["nox>=2026"]
 test = ["pytest>=9.1", "pytest-codspeed>=5", "pytest-cov>=7", "pytest-randomly>=5"]
 
 [build-system]
@@ -106,7 +105,7 @@ extend = ".config/ruff.toml"
 
 [tool.ruff.lint]
 extend-select = ["A", "SLF001"]
-ignore = ["EM101", "EM102", "PLR2004", "S101", "TRY003"]
+ignore = ["EM101", "EM102", "PLR2004", "TRY003"]
 
 # ref: <https://docs.astral.sh/ty/coming-from-mypy-or-pyright/#recommended-configuration>
 [tool.ty.analysis]

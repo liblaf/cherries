@@ -75,7 +75,7 @@ shows only reviewed runs in that history. All filters must match.
 | `--param KEY=JSON` | Match a top-level parameter by value. Strings require JSON quotes, as in `--param 'mode="fast"'`. |
 | `--search TEXT` | Match a case-sensitive substring of the name, description or entry script path. For an [output filename](../how-to/review.md), search the saved files. |
 | `--limit N` | Return at most N matching runs. Zero returns no records. Negative values are invalid. |
-| `--status STATUS` | Select `RUNNING`, `FINISHED` (default), `FAILED` or `ALL`, in either case. Archives and upstream histories accept only `FINISHED` and `ALL`. |
+| `--status STATUS` | Select `RUNNING`, `FINISHED` (default), `FAILED` or `ALL`, case-insensitively. Archives and upstream histories accept only `FINISHED` and `ALL`. |
 | `--json` | Return an array of [manifests](run-format.md#runyaml) with a `status` field. |
 
 Local rows contain the ID, [status](../explanation/storage.md#what-a-tmp-directory-means),

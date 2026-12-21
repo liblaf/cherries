@@ -113,7 +113,7 @@ def test_restic_lineage_prune_and_remove(repo: Path, tmp_path: Path) -> None:
     for run_id in (r1, r2, r3):
         remote.push(local.get(run_id))
 
-    lineage = [item["id"] for item in remote.lineage(tags=["selected"])]
+    lineage = [item["id"] for item in remote.lineage([r2])]
     assert lineage == [
         "00000000-0000-7000-8000-000000000002",
         "00000000-0000-7000-8000-000000000001",

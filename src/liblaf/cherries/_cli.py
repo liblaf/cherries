@@ -148,7 +148,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     push = command("push", "Archive selected finished runs")
-    push.add_argument("runs", nargs="*", metavar="RUN", help="Run ID or local path")
+    push.add_argument(
+        "runs", nargs="*", metavar="RUN", help="Finished run ID or local path"
+    )
     push.add_argument(
         "--all",
         dest="all_runs",
